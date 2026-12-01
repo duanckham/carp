@@ -736,7 +736,7 @@ fn proxy_defaults(mode: &ProxyMode, full_stack: bool) -> ProxyDefaults {
     match (mode, full_stack) {
         (ProxyMode::Socks, true) => ProxyDefaults {
             bind: "127.0.0.1",
-            port: "1234",
+            port: "3333",
             http2: true,
             doh: true,
             sni: DEFAULT_SOCKS_SNI,
@@ -1413,7 +1413,7 @@ fn print_command_help(command: &str) {
         "socks" | "http-proxy" | "l4-socks" | "l4-http-proxy" => {
             let full_socks = command == "socks";
             let default_port = if full_socks {
-                "1234"
+                "3333"
             } else if command.ends_with("socks") {
                 "1080"
             } else {
@@ -1758,7 +1758,7 @@ mod tests {
     fn socks_defaults_to_http2_and_doh() {
         let defaults = proxy_defaults(&ProxyMode::Socks, true);
         assert_eq!(defaults.bind, "127.0.0.1");
-        assert_eq!(defaults.port, "1234");
+        assert_eq!(defaults.port, "3333");
         assert!(defaults.http2);
         assert!(defaults.doh);
         assert_eq!(defaults.sni, "mp.weixin.qq.com");

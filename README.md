@@ -91,7 +91,7 @@ SOCKS5 with TCP and UDP ASSOCIATE:
 carp socks
 ```
 
-The full `socks` command defaults to `127.0.0.1:1234`, TCP/HTTP/2 CONNECT-IP,
+The full `socks` command defaults to `127.0.0.1:3333`, TCP/HTTP/2 CONNECT-IP,
 DoH resolution inside the tunnel, and the SNI `mp.weixin.qq.com`. Override any
 of them with `--bind`, `--port`, `--http2=false`, `--no-doh`, or
 `--sni-address`.
@@ -237,7 +237,7 @@ Common tunnel options:
 | Flag | Meaning |
 |---|---|
 | `-b, --bind` | Listen address, default `127.0.0.1` |
-| `-p, --port` | Listen port: `socks` default 1234, `l4-socks` 1080, HTTP proxies 8000 |
+| `-p, --port` | Listen port: `socks` default 3333, `l4-socks` 1080, HTTP proxies 8000 |
 | `-P, --connect-port` | MASQUE port, default 443 |
 | `-6, --ipv6` | Prefer the IPv6 endpoint |
 | `-s, --sni-address` | TLS server name; `socks` default `mp.weixin.qq.com` |
