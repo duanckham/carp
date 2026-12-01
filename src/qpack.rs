@@ -1,14 +1,15 @@
+use std::borrow::Cow;
 use std::fmt;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Field {
-    pub name: String,
-    pub value: Option<String>,
+pub struct Field<'a> {
+    pub name: Cow<'a, str>,
+    pub value: Option<Cow<'a, str>>,
 }
 
-impl Field {
+impl Field<'_> {
     pub fn text(&self) -> Option<(&str, &str)> {
-        Some((self.name.as_str(), self.value.as_deref()?))
+        Some((self.name.as_ref(), self.value.as_deref()?))
     }
 }
 
@@ -180,16 +181,16 @@ fn put_string(out: &mut Vec<u8>, value: &str, prefix_bits: u8) {
     out.extend_from_slice(value.as_bytes());
 }
 
-fn get_string(buf: &[u8], prefix_bits: u8) -> Option<(Option<String>, usize)> {
+fn get_string<'a>(buf: &'a [u8], prefix_bits: u8) -> Option<(Option<Cow<'a, str>>, usize)> {
     let huffman = *buf.first()? & (1u8 << prefix_bits) != 0;
     let (len, header) = get_prefixed_int(buf, prefix_bits)?;
     let len = usize::try_from(len).ok()?;
     let end = header.checked_add(len)?;
     let raw = buf.get(header..end)?;
     if huffman {
-        Some((Some(crate::huffman::decode(raw)?), end))
+        Some((Some(Cow::Owned(crate::huffman::decode(raw)?)), end))
     } else {
-        Some((Some(String::from_utf8_lossy(raw).into_owned()), end))
+        Some((Some(String::from_utf8_lossy(raw)), end))
     }
 }
 
@@ -201,6 +202,12 @@ pub fn encode_fields(fields: &[(&str, &str)]) -> Vec<u8> {
         out.extend_from_slice(name.as_bytes());
         put_string(&mut out, value, 7);
     }
+    out
+}
+
+pub fn encode_fields_with_prefix(fields: &[(&str, &str)]) -> Vec<u8> {
+    let mut out = vec![0, 0];
+    out.extend(encode_fields(fields));
     out
 }
 
@@ -216,7 +223,7 @@ pub fn encode_status(status: u16) -> Vec<u8> {
     encode_fields(&[(":status", &status.to_string())])
 }
 
-pub fn decode_fields(buf: &[u8]) -> Result<Vec<Field>, DecodeError> {
+pub fn decode_fields<'a>(buf: &'a [u8]) -> Result<Vec<Field<'a>>, DecodeError> {
     let mut fields = Vec::new();
     let mut offset = 0usize;
     while offset < buf.len() {
@@ -228,18 +235,18 @@ pub fn decode_fields(buf: &[u8]) -> Result<Vec<Field>, DecodeError> {
             if static_ref {
                 if let Some((name, value)) = STATIC_TABLE.get(index as usize) {
                     fields.push(Field {
-                        name: (*name).to_string(),
-                        value: Some((*value).to_string()),
+                        name: Cow::Borrowed(*name),
+                        value: Some(Cow::Borrowed(*value)),
                     });
                 } else {
                     fields.push(Field {
-                        name: String::new(),
+                        name: Cow::Borrowed(""),
                         value: None,
                     });
                 }
             } else {
                 fields.push(Field {
-                    name: String::new(),
+                    name: Cow::Borrowed(""),
                     value: None,
                 });
             }
@@ -252,12 +259,12 @@ pub fn decode_fields(buf: &[u8]) -> Result<Vec<Field>, DecodeError> {
             let name = if static_ref {
                 STATIC_TABLE
                     .get(index as usize)
-                    .map(|(name, _)| (*name).to_string())
+                    .map(|(name, _)| Cow::Borrowed(*name))
             } else {
                 None
             };
             fields.push(Field {
-                name: name.unwrap_or_default(),
+                name: name.unwrap_or(Cow::Borrowed("")),
                 value,
             });
         } else if first & 0x20 != 0 {
@@ -266,14 +273,14 @@ pub fn decode_fields(buf: &[u8]) -> Result<Vec<Field>, DecodeError> {
             let (value, used) = get_string(&buf[offset..], 7).ok_or(DecodeError)?;
             offset += used;
             fields.push(Field {
-                name: name.unwrap_or_default(),
+                name: name.unwrap_or(Cow::Borrowed("")),
                 value,
             });
         } else if first & 0x10 != 0 {
             let (_, used) = get_prefixed_int(&buf[offset..], 4).ok_or(DecodeError)?;
             offset += used;
             fields.push(Field {
-                name: String::new(),
+                name: Cow::Borrowed(""),
                 value: None,
             });
         } else {
@@ -282,7 +289,7 @@ pub fn decode_fields(buf: &[u8]) -> Result<Vec<Field>, DecodeError> {
             let (value, used) = get_string(&buf[offset..], 7).ok_or(DecodeError)?;
             offset += used;
             fields.push(Field {
-                name: String::new(),
+                name: Cow::Borrowed(""),
                 value,
             });
         }
@@ -290,10 +297,10 @@ pub fn decode_fields(buf: &[u8]) -> Result<Vec<Field>, DecodeError> {
     Ok(fields)
 }
 
-pub fn status_from_fields(fields: &[Field]) -> Option<u16> {
+pub fn status_from_fields(fields: &[Field<'_>]) -> Option<u16> {
     fields
         .iter()
-        .find(|field| field.name == ":status")
+        .find(|field| field.name.as_ref() == ":status")
         .and_then(|field| field.value.as_deref())
         .and_then(|value| value.parse().ok())
 }
@@ -325,6 +332,17 @@ mod tests {
     }
 
     #[test]
+    fn prefixed_field_section_has_zero_insert_count_and_base() {
+        let raw = encode_fields_with_prefix(&[(":method", "POST"), (":path", "/dns-query")]);
+        assert_eq!(&raw[..2], &[0, 0]);
+        let fields = decode_fields(&raw[2..]).unwrap();
+        assert_eq!(
+            fields.iter().filter_map(|f| f.text()).collect::<Vec<_>>(),
+            vec![(":method", "POST"), (":path", "/dns-query")]
+        );
+    }
+
+    #[test]
     fn decodes_static_status() {
         let fields = decode_fields(&[0xD9]).unwrap();
         assert_eq!(status_from_fields(&fields), Some(200));
@@ -342,8 +360,8 @@ mod tests {
         assert_eq!(
             fields,
             vec![Field {
-                name: String::new(),
-                value: Some("v".to_string()),
+                name: Cow::Borrowed(""),
+                value: Some(Cow::Borrowed("v")),
             }]
         );
     }
@@ -353,5 +371,17 @@ mod tests {
         let raw = [0x21, b'x', 0x86, 0xa8, 0xeb, 0x10, 0x64, 0x9c, 0xbf];
         let fields = decode_fields(&raw).unwrap();
         assert_eq!(fields[0].text(), Some(("x", "no-cache")));
+    }
+
+    #[test]
+    fn non_huffman_literals_borrow_the_field_section() {
+        let raw = encode_fields(&[("x-test", "value")]);
+        let fields = decode_fields(&raw).unwrap();
+        assert!(matches!(fields[0].name, Cow::Borrowed("x-test")));
+        let value = fields[0].value.as_ref().unwrap();
+        assert!(matches!(value, Cow::Borrowed("value")));
+        let value_ptr = value.as_ptr() as usize;
+        let section_start = raw.as_ptr() as usize;
+        assert!((section_start..section_start + raw.len()).contains(&value_ptr));
     }
 }

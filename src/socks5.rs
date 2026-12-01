@@ -1,5 +1,4 @@
-use crate::dns::{InTunnelDns, LocalDns};
-use crate::masque::relay_stream;
+use crate::dns::Resolver;
 use crate::tcp::TunnelClient;
 use crate::udp::UdpTunnel;
 use crate::{log_info, log_warn, Result};
@@ -13,10 +12,7 @@ pub struct SocksOptions {
     pub bind: SocketAddr,
     pub username: String,
     pub password: String,
-    pub resolve_locally: bool,
-    pub dns: Option<Arc<InTunnelDns>>,
-    pub local_dns: Option<Arc<LocalDns>>,
-    pub system_dns: bool,
+    pub dns: Option<Arc<Resolver>>,
     pub udp: Option<Arc<UdpTunnel>>,
 }
 
@@ -140,7 +136,7 @@ async fn handle(
         }
     };
     reply(&mut stream, 0, SocketAddr::from(([0, 0, 0, 0], 0))).await?;
-    relay_stream(&mut stream, &mut remote).await
+    remote.relay(&mut stream).await
 }
 
 async fn handle_udp(
@@ -358,43 +354,13 @@ async fn resolve_host(host: &str, port: u16, options: &SocksOptions) -> Result<S
     if let Ok(ip) = host.parse::<std::net::IpAddr>() {
         return Ok(SocketAddr::new(ip, port).to_string());
     }
-    if !options.resolve_locally {
-        if let Some(dns) = &options.dns {
-            let mut addresses = dns.resolve(host).await?;
-            addresses.sort_by_key(|ip| ip.is_ipv6());
-            if let Some(ip) = addresses.first() {
-                return Ok(SocketAddr::new(*ip, port).to_string());
-            }
-            return Err(format!("no in-tunnel address found for {host}").into());
-        }
-        return Ok(format!("{host}:{port}"));
+    let Some(dns) = &options.dns else {
+        return Err(format!("DNS is unavailable for {host}").into());
+    };
+    let mut addresses = dns.resolve(host).await?;
+    addresses.sort_by_key(|ip| ip.is_ipv6());
+    if let Some(ip) = addresses.first() {
+        return Ok(SocketAddr::new(*ip, port).to_string());
     }
-    if !options.system_dns {
-        if let Some(dns) = &options.local_dns {
-            let mut addresses = dns.resolve(host).await?;
-            addresses.sort_by_key(|ip| ip.is_ipv6());
-            if let Some(ip) = addresses.first() {
-                return Ok(SocketAddr::new(*ip, port).to_string());
-            }
-        }
-    }
-    let mut addrs = tokio::net::lookup_host((host, port)).await?;
-    addrs
-        .next()
-        .map(|addr| addr.to_string())
-        .ok_or_else(|| format!("no address found for {host}").into())
-}
-
-pub async fn resolve_target(host: &str, port: u16, resolve_locally: bool) -> Result<String> {
-    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
-        return Ok(SocketAddr::new(ip, port).to_string());
-    }
-    if !resolve_locally {
-        return Err("in-tunnel DNS is not available for this lookup".into());
-    }
-    let mut addrs = tokio::net::lookup_host((host, port)).await?;
-    addrs
-        .next()
-        .map(|addr| addr.to_string())
-        .ok_or_else(|| format!("no address found for {host}").into())
+    Err(format!("no in-tunnel address found for {host}").into())
 }

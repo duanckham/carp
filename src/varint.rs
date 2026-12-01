@@ -1,3 +1,4 @@
+use bytes::BufMut;
 use std::fmt;
 
 pub const MAX_VARINT: u64 = (1 << 62) - 1;
@@ -26,12 +27,16 @@ pub fn encoded_len(value: u64) -> usize {
 }
 
 pub fn put(buf: &mut Vec<u8>, value: u64) {
+    put_buf(buf, value);
+}
+
+pub fn put_buf<B: BufMut>(buf: &mut B, value: u64) {
     assert!(value <= MAX_VARINT, "varint out of range");
     match encoded_len(value) {
-        1 => buf.push(value as u8),
-        2 => buf.extend_from_slice(&((value as u16) | 0x4000).to_be_bytes()),
-        4 => buf.extend_from_slice(&((value as u32) | 0x8000_0000).to_be_bytes()),
-        _ => buf.extend_from_slice(&(value | 0xC000_0000_0000_0000).to_be_bytes()),
+        1 => buf.put_u8(value as u8),
+        2 => buf.put_slice(&((value as u16) | 0x4000).to_be_bytes()),
+        4 => buf.put_slice(&((value as u32) | 0x8000_0000).to_be_bytes()),
+        _ => buf.put_slice(&(value | 0xC000_0000_0000_0000).to_be_bytes()),
     }
 }
 

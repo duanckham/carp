@@ -1,14 +1,16 @@
+use crate::buffer::BufferPool;
 use crate::hooks;
-use crate::masque::{DatagramTransport, HookScope, IpConnection, L4Stream, Proxy, ProxyHooks};
+use crate::masque::{DatagramTransport, HookScope, L4AsyncStream, Proxy, ProxyHooks};
 use crate::portfw::PortMapping;
-use crate::udp::{checksum, Link};
+use crate::udp::{checksum, checksum_parts, Link};
 use crate::{log_info, log_warn, Result};
-use std::collections::{HashMap, VecDeque};
+use bytes::{Buf, Bytes, BytesMut};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::sync::atomic::{AtomicU16, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU16, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, oneshot};
 
@@ -18,14 +20,32 @@ const RST: u8 = 0x04;
 const PSH: u8 = 0x08;
 const ACK: u8 = 0x10;
 
-const ADVERTISED_WINDOW: u16 = 65_535;
-const RETRANSMIT_AFTER: Duration = Duration::from_millis(500);
+const ADVERTISED_WINDOW: u32 = 4 * 1024 * 1024;
+const RCV_WSCALE: u8 = 7;
+const INITIAL_CWND_PACKETS: u32 = 64;
+const MAX_CWND: u32 = 32 * 1024 * 1024;
+const INITIAL_RTO: Duration = Duration::from_millis(500);
+const MIN_RTO: Duration = Duration::from_millis(200);
+const MAX_RTO: Duration = Duration::from_secs(8);
+const MAX_BACKED_OFF_RTO: Duration = Duration::from_secs(30);
+const DUPACK_THRESHOLD: u8 = 3;
+const MAX_SACK_BLOCKS: usize = 8;
 const MAX_RETRIES: u8 = 6;
 const MAX_IDLE: Duration = Duration::from_secs(600);
-const MAX_OUT_OF_ORDER: usize = 64;
-const MAX_OUT_OF_ORDER_BYTES: usize = 256 * 1024;
+const MAX_OUT_OF_ORDER: usize = 1024;
+const MAX_OUT_OF_ORDER_BYTES: usize = 4 * 1024 * 1024;
 
 static IP_ID: AtomicU16 = AtomicU16::new(1);
+
+fn tcp_packet_pool() -> &'static Arc<BufferPool> {
+    static POOL: OnceLock<Arc<BufferPool>> = OnceLock::new();
+    POOL.get_or_init(|| BufferPool::new(512, 2048))
+}
+
+fn tcp_local_read_pool() -> &'static Arc<BufferPool> {
+    static POOL: OnceLock<Arc<BufferPool>> = OnceLock::new();
+    POOL.get_or_init(|| BufferPool::new(128, 16 * 1024))
+}
 
 enum NetworkCommand {
     Dial {
@@ -34,7 +54,7 @@ enum NetworkCommand {
     },
     Write {
         id: u64,
-        data: Vec<u8>,
+        data: Bytes,
     },
     CloseWrite {
         id: u64,
@@ -131,16 +151,7 @@ impl Actor {
                     }
                 }
             }
-            let tunnel = IpConnection::dial_with_mode(
-                &self.link.identity,
-                &self.link.sni,
-                self.link.pin.clone(),
-                self.link.endpoint,
-                self.link.keepalive,
-                self.link.initial_packet_size,
-                self.link.http2,
-            )
-            .await;
+            let tunnel = self.link.dial().await;
             let tunnel = match tunnel {
                 Ok(tunnel) => tunnel,
                 Err(err) => {
@@ -206,6 +217,7 @@ fn run_tunnel_hook(hooks: &ProxyHooks, event: &str, endpoint: SocketAddr) {
 pub enum TunnelClient {
     L4(Arc<Proxy>),
     Ip(Arc<Network>),
+    Hybrid(Arc<HybridClient>),
 }
 
 impl TunnelClient {
@@ -217,47 +229,180 @@ impl TunnelClient {
         Arc::new(Self::Ip(network))
     }
 
-    pub async fn dial(&self, target: &str) -> Result<tokio::io::DuplexStream> {
+    pub fn hybrid(l4: Proxy, ip: Arc<Network>, timeout: Duration) -> Arc<Self> {
+        Arc::new(Self::Hybrid(Arc::new(HybridClient::new(l4, ip, timeout))))
+    }
+
+    pub async fn dial(&self, target: &str) -> Result<TunnelStream> {
         match self {
             Self::L4(proxy) => {
                 let stream = proxy.dial(target).await?;
-                Ok(l4_stream_to_duplex(stream))
+                Ok(TunnelStream::L4(stream.into_async_stream()))
             }
-            Self::Ip(network) => network.dial(target).await,
+            Self::Ip(network) => Ok(TunnelStream::Duplex(network.dial(target).await?)),
+            Self::Hybrid(hybrid) => hybrid.dial(target).await,
         }
     }
 }
 
-fn l4_stream_to_duplex(stream: L4Stream) -> tokio::io::DuplexStream {
-    let (client, server) = tokio::io::duplex(64 * 1024);
-    tokio::spawn(async move {
-        let (mut reader, mut writer) = stream.split();
-        let (mut io_read, mut io_write) = tokio::io::split(server);
-        let upstream = async {
-            let mut buffer = vec![0u8; 32 * 1024];
-            loop {
-                match io_read.read(&mut buffer).await {
-                    Ok(0) | Err(_) => break,
-                    Ok(n) => {
-                        if writer.write_all(&buffer[..n]).await.is_err() {
-                            break;
-                        }
-                    }
+pub enum TunnelStream {
+    Duplex(tokio::io::DuplexStream),
+    L4(L4AsyncStream),
+}
+
+impl AsyncRead for TunnelStream {
+    fn poll_read(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            Self::Duplex(stream) => std::pin::Pin::new(stream).poll_read(cx, buf),
+            Self::L4(stream) => std::pin::Pin::new(stream).poll_read(cx, buf),
+        }
+    }
+}
+
+impl AsyncWrite for TunnelStream {
+    fn poll_write(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        match self.get_mut() {
+            Self::Duplex(stream) => std::pin::Pin::new(stream).poll_write(cx, buf),
+            Self::L4(stream) => std::pin::Pin::new(stream).poll_write(cx, buf),
+        }
+    }
+
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            Self::Duplex(stream) => std::pin::Pin::new(stream).poll_flush(cx),
+            Self::L4(stream) => std::pin::Pin::new(stream).poll_flush(cx),
+        }
+    }
+
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            Self::Duplex(stream) => std::pin::Pin::new(stream).poll_shutdown(cx),
+            Self::L4(stream) => std::pin::Pin::new(stream).poll_shutdown(cx),
+        }
+    }
+}
+
+impl TunnelStream {
+    pub async fn write_bytes(&mut self, bytes: Bytes) -> std::io::Result<()> {
+        match self {
+            Self::Duplex(stream) => stream.write_all(&bytes).await,
+            Self::L4(stream) => stream.write_bytes(bytes).await,
+        }
+    }
+
+    pub async fn relay(&mut self, tcp: &mut TcpStream) -> Result<()> {
+        match self {
+            Self::Duplex(stream) => crate::masque::relay_stream(tcp, stream).await,
+            Self::L4(stream) => crate::masque::relay_l4_stream(tcp, stream).await,
+        }
+    }
+}
+
+pub struct HybridClient {
+    l4: Proxy,
+    ip: Arc<Network>,
+    timeout: Duration,
+    health: L4Health,
+}
+
+impl HybridClient {
+    pub fn new(l4: Proxy, ip: Arc<Network>, timeout: Duration) -> Self {
+        Self {
+            l4,
+            ip,
+            timeout,
+            health: L4Health::new(timeout),
+        }
+    }
+
+    pub async fn dial(&self, target: &str) -> Result<TunnelStream> {
+        if self.health.claim_probe() {
+            match tokio::time::timeout(self.timeout, self.l4.dial(target)).await {
+                Ok(Ok(stream)) => {
+                    self.health.record_success();
+                    return Ok(TunnelStream::L4(stream.into_async_stream()));
+                }
+                Ok(Err(err)) => {
+                    self.health.record_failure();
+                    log_warn!("L4 CONNECT to {target} failed: {err}; falling back to CONNECT-IP");
+                }
+                Err(_) => {
+                    self.l4.invalidate().await;
+                    self.health.record_failure();
+                    log_warn!(
+                        "L4 CONNECT to {target} timed out after {}ms; falling back to CONNECT-IP",
+                        self.timeout.as_millis()
+                    );
                 }
             }
-            writer.finish();
+        }
+        Ok(TunnelStream::Duplex(self.ip.dial(target).await?))
+    }
+}
+
+struct L4Health {
+    failures: AtomicU32,
+    next_probe: Mutex<Option<Instant>>,
+    timeout: Duration,
+}
+
+impl L4Health {
+    fn new(timeout: Duration) -> Self {
+        Self {
+            failures: AtomicU32::new(0),
+            next_probe: Mutex::new(None),
+            timeout,
+        }
+    }
+
+    fn claim_probe(&self) -> bool {
+        let now = Instant::now();
+        let mut next_probe = match self.next_probe.lock() {
+            Ok(next_probe) => next_probe,
+            Err(_) => return false,
         };
-        let downstream = async {
-            while let Ok(Some(data)) = reader.read().await {
-                if io_write.write_all(&data).await.is_err() {
-                    break;
-                }
-            }
-            let _ = io_write.shutdown().await;
-        };
-        tokio::join!(upstream, downstream);
-    });
-    client
+        if next_probe.is_some_and(|deadline| deadline > now) {
+            return false;
+        }
+        *next_probe = Some(now + self.timeout + Duration::from_millis(100));
+        true
+    }
+
+    fn record_success(&self) {
+        self.failures.store(0, Ordering::Relaxed);
+        if let Ok(mut next_probe) = self.next_probe.lock() {
+            *next_probe = None;
+        }
+    }
+
+    fn record_failure(&self) {
+        let failures = self.failures.fetch_add(1, Ordering::Relaxed) + 1;
+        if let Ok(mut next_probe) = self.next_probe.lock() {
+            *next_probe = Some(Instant::now() + l4_backoff(failures));
+        }
+    }
+}
+
+fn l4_backoff(failures: u32) -> Duration {
+    match failures {
+        0 | 1 => Duration::from_secs(5),
+        2 => Duration::from_secs(15),
+        _ => Duration::from_secs(60),
+    }
 }
 
 pub async fn start_remote_forwarding(
@@ -358,8 +503,10 @@ enum ConnectionState {
 }
 
 struct SentSegment {
-    packet: Vec<u8>,
+    sequence_start: u32,
+    packet: Bytes,
     sequence_end: u32,
+    sequence_end_ext: u64,
     sent_at: Instant,
     retries: u8,
 }
@@ -370,18 +517,34 @@ struct Connection {
     state: ConnectionState,
     iss: u32,
     snd_una: u32,
+    snd_una_ext: u64,
     snd_nxt: u32,
-    snd_window: u16,
+    snd_nxt_ext: u64,
+    snd_window: u32,
+    snd_wscale: u8,
+    last_window: u16,
+    cwnd: u32,
+    ssthresh: u32,
+    srtt: Option<Duration>,
+    rttvar: Duration,
+    rto: Duration,
+    rto_backoff: u8,
+    dup_acks: u8,
+    fast_recovery: bool,
+    sack_permitted: bool,
+    sacked: Vec<(u32, u32)>,
     mss: usize,
-    send_queue: VecDeque<u8>,
-    unacked: VecDeque<SentSegment>,
+    send_queue: VecDeque<Bytes>,
+    queued_bytes: usize,
+    unacked: BTreeMap<u64, SentSegment>,
     rcv_nxt: u32,
     pending_fin: Option<u32>,
-    out_of_order: Vec<(u32, Vec<u8>)>,
+    out_of_order: HashMap<u32, Bytes>,
+    out_of_order_bytes: usize,
     remote_fin: bool,
     local_eof: bool,
     fin_sent: bool,
-    pending_local_data: Vec<u8>,
+    pending_local_data: BytesMut,
     local_tx: Option<mpsc::UnboundedSender<LocalCommand>>,
     pending_dial: Option<oneshot::Sender<Result<tokio::io::DuplexStream>>>,
     last_activity: Instant,
@@ -389,12 +552,12 @@ struct Connection {
 }
 
 enum LocalCommand {
-    Data(Vec<u8>),
+    Data(Bytes),
     Close,
 }
 
 enum LocalEvent {
-    Data { id: u64, data: Vec<u8> },
+    Data { id: u64, data: Bytes },
     Eof { id: u64 },
     Failed { id: u64, message: String },
 }
@@ -426,7 +589,7 @@ impl Forwarder {
             tokio::select! {
                 packet = self.datagrams.recv_packet() => {
                     let packet = packet?;
-                    let outbound = self.handle_packet(&packet);
+                    let outbound = self.handle_packet(packet);
                     self.send_all(outbound)?;
                 }
                 event = self.events_rx.recv() => {
@@ -451,7 +614,7 @@ impl Forwarder {
         }
     }
 
-    fn handle_command(&mut self, command: NetworkCommand) -> Vec<Vec<u8>> {
+    fn handle_command(&mut self, command: NetworkCommand) -> Vec<Bytes> {
         match command {
             NetworkCommand::Dial { target, reply } => self.begin_dial(target, reply),
             NetworkCommand::Write { id, data } => {
@@ -462,7 +625,7 @@ impl Forwarder {
                     return Vec::new();
                 };
                 connection.last_activity = Instant::now();
-                connection.send_queue.extend(data);
+                queue_send_data(connection, data);
                 self.service_connection(key)
             }
             NetworkCommand::CloseWrite { id } => {
@@ -490,7 +653,7 @@ impl Forwarder {
         &mut self,
         target: String,
         reply: oneshot::Sender<Result<tokio::io::DuplexStream>>,
-    ) -> Vec<Vec<u8>> {
+    ) -> Vec<Bytes> {
         if reply.is_closed() {
             return Vec::new();
         }
@@ -536,29 +699,50 @@ impl Forwarder {
             state: ConnectionState::SynSent,
             iss,
             snd_una: iss,
+            snd_una_ext: u64::from(iss),
             snd_nxt: iss.wrapping_add(1),
+            snd_nxt_ext: u64::from(iss) + 1,
             snd_window: ADVERTISED_WINDOW,
+            snd_wscale: 0,
+            last_window: 0,
+            cwnd: initial_cwnd(mss),
+            ssthresh: MAX_CWND,
+            srtt: None,
+            rttvar: INITIAL_RTO / 2,
+            rto: INITIAL_RTO,
+            rto_backoff: 0,
+            dup_acks: 0,
+            fast_recovery: false,
+            sack_permitted: false,
+            sacked: Vec::new(),
             mss,
             send_queue: VecDeque::new(),
-            unacked: VecDeque::new(),
+            queued_bytes: 0,
+            unacked: BTreeMap::new(),
             rcv_nxt: 0,
             pending_fin: None,
-            out_of_order: Vec::new(),
+            out_of_order: HashMap::new(),
+            out_of_order_bytes: 0,
             remote_fin: false,
             local_eof: false,
             fin_sent: false,
-            pending_local_data: Vec::new(),
+            pending_local_data: BytesMut::new(),
             local_tx: None,
             pending_dial: Some(reply),
             last_activity: now,
             last_probe: now,
         };
-        connection.unacked.push_back(SentSegment {
-            packet: syn.clone(),
-            sequence_end: iss.wrapping_add(1),
-            sent_at: now,
-            retries: 0,
-        });
+        connection.unacked.insert(
+            u64::from(iss),
+            SentSegment {
+                sequence_start: iss,
+                packet: syn.clone(),
+                sequence_end: iss.wrapping_add(1),
+                sequence_end_ext: u64::from(iss) + 1,
+                sent_at: now,
+                retries: 0,
+            },
+        );
         self.connections.insert(key, connection);
         self.by_id.insert(id, key);
         vec![syn]
@@ -581,15 +765,15 @@ impl Forwarder {
         None
     }
 
-    fn send_all(&self, packets: Vec<Vec<u8>>) -> Result<()> {
+    fn send_all(&self, packets: Vec<Bytes>) -> Result<()> {
         for packet in packets {
             self.datagrams.send_packet(&packet)?;
         }
         Ok(())
     }
 
-    fn handle_packet(&mut self, packet: &[u8]) -> Vec<Vec<u8>> {
-        let Some(segment) = parse_tcp_packet(packet) else {
+    fn handle_packet(&mut self, packet: Bytes) -> Vec<Bytes> {
+        let Some(segment) = parse_tcp_packet_bytes(&packet) else {
             return Vec::new();
         };
         let key = TcpKey {
@@ -607,7 +791,7 @@ impl Forwarder {
                 if existing.state == ConnectionState::SynReceived
                     && existing.rcv_nxt == segment.sequence.wrapping_add(1)
                 {
-                    if let Some(front) = existing.unacked.front() {
+                    if let Some(front) = existing.unacked.values().next() {
                         return vec![front.packet.clone()];
                     }
                 }
@@ -635,12 +819,7 @@ impl Forwarder {
         self.handle_segment(key, segment)
     }
 
-    fn accept_syn(
-        &mut self,
-        key: TcpKey,
-        listener: &Listener,
-        segment: TcpSegment,
-    ) -> Vec<Vec<u8>> {
+    fn accept_syn(&mut self, key: TcpKey, listener: &Listener, segment: TcpSegment) -> Vec<Bytes> {
         let iss = random_u32();
         let max_mss = self.max_segment_size(key);
         let peer_mss = segment.mss.unwrap_or(536) as usize;
@@ -656,41 +835,63 @@ impl Forwarder {
         let id = self.next_id;
         self.next_id = self.next_id.wrapping_add(1).max(1);
         let now = Instant::now();
+        let snd_wscale = segment.window_scale.unwrap_or(0);
         let mut connection = Connection {
             id,
             target: listener.target.clone(),
             state: ConnectionState::SynReceived,
             iss,
             snd_una: iss,
+            snd_una_ext: u64::from(iss),
             snd_nxt: iss.wrapping_add(1),
-            snd_window: segment.window,
+            snd_nxt_ext: u64::from(iss) + 1,
+            snd_window: u32::from(segment.window),
+            snd_wscale,
+            last_window: segment.window,
+            cwnd: initial_cwnd(mss),
+            ssthresh: MAX_CWND,
+            srtt: None,
+            rttvar: INITIAL_RTO / 2,
+            rto: INITIAL_RTO,
+            rto_backoff: 0,
+            dup_acks: 0,
+            fast_recovery: false,
+            sack_permitted: segment.sack_permitted,
+            sacked: Vec::new(),
             mss,
             send_queue: VecDeque::new(),
-            unacked: VecDeque::new(),
+            queued_bytes: 0,
+            unacked: BTreeMap::new(),
             rcv_nxt: segment.sequence.wrapping_add(1),
             pending_fin: None,
-            out_of_order: Vec::new(),
+            out_of_order: HashMap::new(),
+            out_of_order_bytes: 0,
             remote_fin: false,
             local_eof: false,
             fin_sent: false,
-            pending_local_data: Vec::new(),
+            pending_local_data: BytesMut::new(),
             local_tx: None,
             pending_dial: None,
             last_activity: now,
             last_probe: now,
         };
-        connection.unacked.push_back(SentSegment {
-            packet: synack.clone(),
-            sequence_end: iss.wrapping_add(1),
-            sent_at: now,
-            retries: 0,
-        });
+        connection.unacked.insert(
+            u64::from(iss),
+            SentSegment {
+                sequence_start: iss,
+                packet: synack.clone(),
+                sequence_end: iss.wrapping_add(1),
+                sequence_end_ext: u64::from(iss) + 1,
+                sent_at: now,
+                retries: 0,
+            },
+        );
         self.connections.insert(key, connection);
         self.by_id.insert(id, key);
         vec![synack]
     }
 
-    fn handle_segment(&mut self, key: TcpKey, segment: TcpSegment) -> Vec<Vec<u8>> {
+    fn handle_segment(&mut self, key: TcpKey, segment: TcpSegment) -> Vec<Bytes> {
         let mut outbound = Vec::new();
         let mut reset = false;
         let mut start_local = None;
@@ -699,7 +900,8 @@ impl Forwarder {
             let Some(connection) = self.connections.get_mut(&key) else {
                 return Vec::new();
             };
-            connection.last_activity = Instant::now();
+            let now = Instant::now();
+            connection.last_activity = now;
 
             if connection.state == ConnectionState::SynSent {
                 if segment.flags & (SYN | ACK) != SYN | ACK
@@ -707,9 +909,18 @@ impl Forwarder {
                 {
                     reset = true;
                 } else {
+                    if let Some(front) = connection.unacked.values().next() {
+                        if front.retries == 0 {
+                            note_rtt(connection, now.saturating_duration_since(front.sent_at));
+                        }
+                    }
                     connection.snd_una = segment.acknowledgement;
-                    connection.unacked.pop_front();
-                    connection.snd_window = segment.window;
+                    connection.snd_una_ext = u64::from(connection.iss) + 1;
+                    connection.unacked.pop_first();
+                    connection.snd_wscale = segment.window_scale.unwrap_or(0);
+                    connection.snd_window = u32::from(segment.window);
+                    connection.last_window = segment.window;
+                    connection.sack_permitted = segment.sack_permitted;
                     connection.mss = connection
                         .mss
                         .min(segment.mss.unwrap_or(536) as usize)
@@ -723,17 +934,39 @@ impl Forwarder {
                 if seq_after(segment.acknowledgement, connection.snd_nxt) {
                     reset = true;
                 } else {
+                    let window_unchanged = segment.window == connection.last_window;
+                    connection.last_window = segment.window;
                     if !seq_after(connection.snd_una, segment.acknowledgement) {
-                        connection.snd_window = segment.window;
+                        connection.snd_window =
+                            scaled_window(segment.window, connection.snd_wscale);
                     }
+                    merge_sack_blocks(connection, &segment.sack_blocks);
                     if seq_after(segment.acknowledgement, connection.snd_una) {
-                        connection.snd_una = segment.acknowledgement;
-                        while let Some(front) = connection.unacked.front() {
-                            if seq_at_or_after(connection.snd_una, front.sequence_end) {
-                                connection.unacked.pop_front();
-                            } else {
-                                break;
+                        let acked = segment.acknowledgement.wrapping_sub(connection.snd_una);
+                        if let Some(front) = connection.unacked.values().next() {
+                            if front.retries == 0 {
+                                note_rtt(connection, now.saturating_duration_since(front.sent_at));
                             }
+                        }
+                        connection.snd_una = segment.acknowledgement;
+                        connection.snd_una_ext =
+                            extend_sequence(connection.snd_una_ext, segment.acknowledgement);
+                        if connection.fast_recovery {
+                            connection.cwnd = connection.ssthresh.clamp(4 * 1024, MAX_CWND);
+                            connection.fast_recovery = false;
+                        } else {
+                            note_ack(connection, acked);
+                        }
+                        connection.dup_acks = 0;
+                        trim_sacked(connection);
+                        while connection
+                            .unacked
+                            .first_key_value()
+                            .is_some_and(|(_, segment)| {
+                                segment.sequence_end_ext <= connection.snd_una_ext
+                            })
+                        {
+                            connection.unacked.pop_first();
                         }
                         if connection.state == ConnectionState::SynReceived
                             && seq_at_or_after(connection.snd_una, connection.iss.wrapping_add(1))
@@ -744,53 +977,71 @@ impl Forwarder {
                                 connection.target.clone(),
                             ));
                         }
+                    } else if segment.acknowledgement == connection.snd_una
+                        && segment.payload.is_empty()
+                        && window_unchanged
+                        && !connection.unacked.is_empty()
+                    {
+                        connection.dup_acks = connection.dup_acks.saturating_add(1);
+                        if connection.dup_acks == DUPACK_THRESHOLD {
+                            let flight = connection.snd_nxt.wrapping_sub(connection.snd_una);
+                            let floor = (connection.mss as u32).saturating_mul(2);
+                            connection.ssthresh = (flight / 2).max(floor).min(MAX_CWND);
+                            connection.cwnd = connection
+                                .ssthresh
+                                .saturating_add((connection.mss as u32).saturating_mul(3))
+                                .min(MAX_CWND);
+                            connection.fast_recovery = true;
+                            if let Some(packet) = retransmit_first_missing(connection, now) {
+                                outbound.push(packet);
+                            }
+                        } else if connection.fast_recovery {
+                            connection.cwnd = connection
+                                .cwnd
+                                .saturating_add(connection.mss as u32)
+                                .min(MAX_CWND);
+                        }
+                    } else {
+                        connection.dup_acks = 0;
                     }
                 }
             }
 
             if !reset {
                 let mut received = handshake_ack;
-                if !segment.payload.is_empty() {
+                let payload_len = segment.payload.len();
+                if payload_len != 0 {
                     if segment.sequence == connection.rcv_nxt {
-                        deliver_local(connection, &segment.payload);
-                        connection.rcv_nxt = connection
-                            .rcv_nxt
-                            .wrapping_add(segment.payload.len() as u32);
+                        deliver_local(connection, segment.payload);
+                        connection.rcv_nxt = connection.rcv_nxt.wrapping_add(payload_len as u32);
                         drain_out_of_order(connection);
                         received = true;
                     } else if seq_after(segment.sequence, connection.rcv_nxt) {
-                        let duplicate = connection
-                            .out_of_order
-                            .iter()
-                            .any(|(sequence, _)| *sequence == segment.sequence);
-                        let bytes = connection
-                            .out_of_order
-                            .iter()
-                            .map(|(_, data)| data.len())
-                            .sum::<usize>();
+                        let duplicate = connection.out_of_order.contains_key(&segment.sequence);
                         if !duplicate
                             && connection.out_of_order.len() < MAX_OUT_OF_ORDER
-                            && bytes + segment.payload.len() <= MAX_OUT_OF_ORDER_BYTES
+                            && connection.out_of_order_bytes + payload_len <= MAX_OUT_OF_ORDER_BYTES
                         {
                             connection
                                 .out_of_order
-                                .push((segment.sequence, segment.payload.clone()));
+                                .insert(segment.sequence, segment.payload);
+                            connection.out_of_order_bytes += payload_len;
                         }
                         received = true;
                     } else {
                         let offset = connection.rcv_nxt.wrapping_sub(segment.sequence) as usize;
-                        if offset < segment.payload.len() {
-                            deliver_local(connection, &segment.payload[offset..]);
+                        if offset < payload_len {
+                            deliver_local(connection, segment.payload.slice(offset..));
                             connection.rcv_nxt = connection
                                 .rcv_nxt
-                                .wrapping_add((segment.payload.len() - offset) as u32);
+                                .wrapping_add((payload_len - offset) as u32);
                             drain_out_of_order(connection);
                         }
                         received = true;
                     }
                 }
                 if segment.flags & FIN != 0 {
-                    let fin = segment.sequence.wrapping_add(segment.payload.len() as u32);
+                    let fin = segment.sequence.wrapping_add(payload_len as u32);
                     if seq_at_or_after(fin, connection.rcv_nxt) {
                         connection.pending_fin = Some(match connection.pending_fin {
                             Some(current) if seq_after(current, fin) => fin,
@@ -803,13 +1054,19 @@ impl Forwarder {
                 }
 
                 if received {
-                    outbound.push(build_tcp_segment(
+                    let sacks = if connection.sack_permitted {
+                        local_sack_blocks(&connection.out_of_order, connection.rcv_nxt)
+                    } else {
+                        Vec::new()
+                    };
+                    outbound.push(build_tcp_segment_with_sack(
                         key,
                         connection.snd_nxt,
                         connection.rcv_nxt,
                         ACK,
                         &[],
                         None,
+                        &sacks,
                     ));
                 }
             }
@@ -846,7 +1103,10 @@ impl Forwarder {
         let events = self.events.clone();
         tokio::spawn(async move {
             match TcpStream::connect(&target).await {
-                Ok(stream) => local_connection_loop(stream, id, events, rx).await,
+                Ok(stream) => {
+                    let _ = stream.set_nodelay(true);
+                    local_connection_loop(stream, id, events, rx).await;
+                }
                 Err(err) => {
                     let _ = events.send(LocalEvent::Failed {
                         id,
@@ -881,7 +1141,7 @@ impl Forwarder {
         }
     }
 
-    fn handle_local_event(&mut self, event: LocalEvent) -> Vec<Vec<u8>> {
+    fn handle_local_event(&mut self, event: LocalEvent) -> Vec<Bytes> {
         let (id, kind) = match event {
             LocalEvent::Data { id, data } => (id, LocalEventKind::Data(data)),
             LocalEvent::Eof { id } => (id, LocalEventKind::Eof),
@@ -896,7 +1156,7 @@ impl Forwarder {
         connection.last_activity = Instant::now();
         match kind {
             LocalEventKind::Data(data) => {
-                connection.send_queue.extend(data);
+                queue_send_data(connection, data);
             }
             LocalEventKind::Eof => connection.local_eof = true,
             LocalEventKind::Failed(message) => {
@@ -916,7 +1176,7 @@ impl Forwarder {
         self.service_connection(key)
     }
 
-    fn service_connection(&mut self, key: TcpKey) -> Vec<Vec<u8>> {
+    fn service_connection(&mut self, key: TcpKey) -> Vec<Bytes> {
         let Some(connection) = self.connections.get_mut(&key) else {
             return Vec::new();
         };
@@ -926,7 +1186,7 @@ impl Forwarder {
         let mut outbound = Vec::new();
         loop {
             let outstanding = connection.snd_nxt.wrapping_sub(connection.snd_una);
-            let window = u32::from(connection.snd_window);
+            let window = connection.snd_window.min(connection.cwnd);
             if window == 0 || outstanding >= window {
                 break;
             }
@@ -935,44 +1195,56 @@ impl Forwarder {
                     let sequence = connection.snd_nxt;
                     let packet =
                         build_tcp_segment(key, sequence, connection.rcv_nxt, FIN | ACK, &[], None);
+                    let sequence_end_ext = connection.snd_nxt_ext + 1;
                     connection.snd_nxt = connection.snd_nxt.wrapping_add(1);
-                    connection.unacked.push_back(SentSegment {
-                        packet: packet.clone(),
-                        sequence_end: connection.snd_nxt,
-                        sent_at: Instant::now(),
-                        retries: 0,
-                    });
+                    connection.snd_nxt_ext = sequence_end_ext;
+                    connection.unacked.insert(
+                        sequence_end_ext - 1,
+                        SentSegment {
+                            sequence_start: sequence,
+                            packet: packet.clone(),
+                            sequence_end: connection.snd_nxt,
+                            sequence_end_ext,
+                            sent_at: Instant::now(),
+                            retries: 0,
+                        },
+                    );
                     connection.fin_sent = true;
                     outbound.push(packet);
                 }
                 break;
             }
             let allowance = (window - outstanding) as usize;
-            let length = connection
-                .send_queue
-                .len()
-                .min(connection.mss)
-                .min(allowance);
+            let length = connection.queued_bytes.min(connection.mss).min(allowance);
             if length == 0 {
                 break;
             }
-            let payload = connection.send_queue.drain(..length).collect::<Vec<_>>();
+            let payload = take_front_bytes(&mut connection.send_queue, length);
+            connection.queued_bytes -= length;
             let sequence = connection.snd_nxt;
             let packet =
                 build_tcp_segment(key, sequence, connection.rcv_nxt, PSH | ACK, &payload, None);
+            let sequence_start_ext = connection.snd_nxt_ext;
+            let sequence_end_ext = sequence_start_ext + length as u64;
             connection.snd_nxt = connection.snd_nxt.wrapping_add(length as u32);
-            connection.unacked.push_back(SentSegment {
-                packet: packet.clone(),
-                sequence_end: connection.snd_nxt,
-                sent_at: Instant::now(),
-                retries: 0,
-            });
+            connection.snd_nxt_ext = sequence_end_ext;
+            connection.unacked.insert(
+                sequence_start_ext,
+                SentSegment {
+                    sequence_start: sequence,
+                    packet: packet.clone(),
+                    sequence_end: connection.snd_nxt,
+                    sequence_end_ext,
+                    sent_at: Instant::now(),
+                    retries: 0,
+                },
+            );
             outbound.push(packet);
         }
         outbound
     }
 
-    fn handle_tick(&mut self) -> Vec<Vec<u8>> {
+    fn handle_tick(&mut self) -> Vec<Bytes> {
         let now = Instant::now();
         let keys = self.connections.keys().copied().collect::<Vec<_>>();
         let mut outbound = Vec::new();
@@ -986,10 +1258,11 @@ impl Forwarder {
                 reset.push(key);
                 continue;
             }
+            let rto = current_rto(connection);
             if connection.snd_window == 0
                 && (!connection.send_queue.is_empty()
                     || (connection.local_eof && !connection.fin_sent))
-                && now.duration_since(connection.last_probe) >= RETRANSMIT_AFTER
+                && now.duration_since(connection.last_probe) >= rto
             {
                 connection.last_probe = now;
                 outbound.push(build_tcp_segment(
@@ -1001,8 +1274,22 @@ impl Forwarder {
                     None,
                 ));
             }
-            if let Some(front) = connection.unacked.front_mut() {
-                if now.duration_since(front.sent_at) >= RETRANSMIT_AFTER {
+            let timed_out = connection
+                .unacked
+                .values()
+                .next()
+                .is_some_and(|front| now.duration_since(front.sent_at) >= rto);
+            if timed_out {
+                note_timeout(connection);
+                let floor = (connection.mss as u32).saturating_mul(2);
+                connection.ssthresh = (connection.cwnd / 2).max(floor).min(MAX_CWND);
+                connection.cwnd = (connection.mss as u32)
+                    .saturating_mul(4)
+                    .max(4 * 1024)
+                    .min(connection.ssthresh);
+            }
+            if let Some(front) = connection.unacked.values_mut().next() {
+                if now.duration_since(front.sent_at) >= rto {
                     if front.retries >= MAX_RETRIES {
                         reset.push(key);
                         continue;
@@ -1059,7 +1346,7 @@ impl Forwarder {
             .max(1)
     }
 
-    fn reset_packet(&self, key: TcpKey) -> Option<Vec<u8>> {
+    fn reset_packet(&self, key: TcpKey) -> Option<Bytes> {
         let connection = self.connections.get(&key)?;
         Some(build_tcp_segment(
             key,
@@ -1087,17 +1374,25 @@ impl Forwarder {
 }
 
 enum LocalEventKind {
-    Data(Vec<u8>),
+    Data(Bytes),
     Eof,
     Failed(String),
 }
 
-fn deliver_local(connection: &mut Connection, data: &[u8]) {
+fn deliver_local(connection: &mut Connection, data: Bytes) {
     if let Some(tx) = &connection.local_tx {
-        let _ = tx.send(LocalCommand::Data(data.to_vec()));
+        let _ = tx.send(LocalCommand::Data(data));
     } else {
-        connection.pending_local_data.extend_from_slice(data);
+        connection.pending_local_data.extend_from_slice(&data);
     }
+}
+
+fn queue_send_data(connection: &mut Connection, data: Bytes) {
+    if data.is_empty() {
+        return;
+    }
+    connection.queued_bytes += data.len();
+    connection.send_queue.push_back(data);
 }
 
 fn flush_pending_local(connection: &mut Connection) {
@@ -1105,9 +1400,8 @@ fn flush_pending_local(connection: &mut Connection) {
         return;
     };
     if !connection.pending_local_data.is_empty() {
-        let _ = tx.send(LocalCommand::Data(std::mem::take(
-            &mut connection.pending_local_data,
-        )));
+        let data = std::mem::take(&mut connection.pending_local_data);
+        let _ = tx.send(LocalCommand::Data(data.freeze()));
     }
     if connection.remote_fin {
         let _ = tx.send(LocalCommand::Close);
@@ -1125,16 +1419,41 @@ fn consume_fin(connection: &mut Connection) {
 }
 
 fn drain_out_of_order(connection: &mut Connection) {
-    while let Some(index) = connection
-        .out_of_order
-        .iter()
-        .position(|(sequence, _)| *sequence == connection.rcv_nxt)
-    {
-        let (_, data) = connection.out_of_order.remove(index);
-        deliver_local(connection, &data);
-        connection.rcv_nxt = connection.rcv_nxt.wrapping_add(data.len() as u32);
+    while let Some(data) = connection.out_of_order.remove(&connection.rcv_nxt) {
+        let length = data.len();
+        connection.out_of_order_bytes = connection.out_of_order_bytes.saturating_sub(length);
+        deliver_local(connection, data);
+        connection.rcv_nxt = connection.rcv_nxt.wrapping_add(length as u32);
     }
     consume_fin(connection);
+}
+
+fn take_front_bytes(queue: &mut VecDeque<Bytes>, length: usize) -> Bytes {
+    if length == 0 {
+        return Bytes::new();
+    }
+    if queue.front().is_some_and(|front| front.len() >= length) {
+        let front = queue.front_mut().expect("send queue front exists");
+        let data = front.split_to(length);
+        if front.is_empty() {
+            queue.pop_front();
+        }
+        return data;
+    }
+
+    let mut data = BytesMut::with_capacity(length);
+    let mut remaining = length;
+    while remaining > 0 {
+        let front = queue.front_mut().expect("send queue length mismatch");
+        let take = front.len().min(remaining);
+        data.extend_from_slice(&front[..take]);
+        front.advance(take);
+        remaining -= take;
+        if front.is_empty() {
+            queue.pop_front();
+        }
+    }
+    data.freeze()
 }
 
 async fn local_connection_loop(
@@ -1144,21 +1463,25 @@ async fn local_connection_loop(
     mut commands: mpsc::UnboundedReceiver<LocalCommand>,
 ) {
     let (mut read, mut write) = tokio::io::split(stream);
-    let mut buffer = vec![0u8; 16 * 1024];
+    let pool = tcp_local_read_pool();
     let mut read_open = true;
     let mut write_open = true;
     while read_open || write_open {
         tokio::select! {
-            read_result = read.read(&mut buffer), if read_open => {
+            read_result = async {
+                let mut buffer = pool.acquire();
+                let read = read.read_buf(buffer.as_mut_buf()).await?;
+                Ok::<_, std::io::Error>((buffer, read))
+            }, if read_open => {
                 match read_result {
-                    Ok(0) => {
+                    Ok((_, 0)) => {
                         read_open = false;
                         let _ = events.send(LocalEvent::Eof { id });
                     }
-                    Ok(n) => {
+                    Ok((buffer, _)) => {
                         let _ = events.send(LocalEvent::Data {
                             id,
-                            data: buffer[..n].to_vec(),
+                            data: buffer.into_bytes(),
                         });
                     }
                     Err(err) => {
@@ -1200,22 +1523,26 @@ async fn virtual_connection_loop(
     mut local_commands: mpsc::UnboundedReceiver<LocalCommand>,
 ) {
     let (mut read, mut write) = tokio::io::split(stream);
-    let mut buffer = vec![0u8; 16 * 1024];
+    let pool = tcp_local_read_pool();
     let mut read_open = true;
     let mut write_open = true;
     while read_open || write_open {
         tokio::select! {
-            read_result = read.read(&mut buffer), if read_open => {
+            read_result = async {
+                let mut buffer = pool.acquire();
+                let read = read.read_buf(buffer.as_mut_buf()).await?;
+                Ok::<_, std::io::Error>((buffer, read))
+            }, if read_open => {
                 match read_result {
-                    Ok(0) => {
+                    Ok((_, 0)) => {
                         read_open = false;
                         let _ = commands.send(NetworkCommand::CloseWrite { id });
                     }
-                    Ok(n) => {
+                    Ok((buffer, _)) => {
                         if commands
                             .send(NetworkCommand::Write {
                                 id,
-                                data: buffer[..n].to_vec(),
+                                data: buffer.into_bytes(),
                             })
                             .is_err()
                         {
@@ -1259,11 +1586,19 @@ struct TcpSegment {
     acknowledgement: u32,
     flags: u8,
     window: u16,
-    payload: Vec<u8>,
+    payload: Bytes,
     mss: Option<u16>,
+    window_scale: Option<u8>,
+    sack_permitted: bool,
+    sack_blocks: Vec<(u32, u32)>,
 }
 
+#[cfg(test)]
 fn parse_tcp_packet(packet: &[u8]) -> Option<TcpSegment> {
+    parse_tcp_packet_bytes(&Bytes::copy_from_slice(packet))
+}
+
+fn parse_tcp_packet_bytes(packet: &Bytes) -> Option<TcpSegment> {
     match packet.first()? >> 4 {
         4 => {
             if packet.len() < 20 {
@@ -1292,8 +1627,8 @@ fn parse_tcp_packet(packet: &[u8]) -> Option<TcpSegment> {
                 )),
                 0,
             );
-            let tcp = &packet[header_len..total_len];
-            if !valid_tcp_checksum(source.ip(), destination.ip(), tcp) {
+            let tcp = packet.slice(header_len..total_len);
+            if !valid_tcp_checksum(source.ip(), destination.ip(), &tcp) {
                 return None;
             }
             parse_tcp_segment(source.ip(), destination.ip(), tcp)
@@ -1312,8 +1647,8 @@ fn parse_tcp_packet(packet: &[u8]) -> Option<TcpSegment> {
             let source = IpAddr::V6(Ipv6Addr::from(raw));
             raw.copy_from_slice(&packet[24..40]);
             let destination = IpAddr::V6(Ipv6Addr::from(raw));
-            let tcp = &packet[40..end];
-            if !valid_tcp_checksum(source, destination, tcp) {
+            let tcp = packet.slice(40..end);
+            if !valid_tcp_checksum(source, destination, &tcp) {
                 return None;
             }
             parse_tcp_segment(source, destination, tcp)
@@ -1322,7 +1657,7 @@ fn parse_tcp_packet(packet: &[u8]) -> Option<TcpSegment> {
     }
 }
 
-fn parse_tcp_segment(source: IpAddr, destination: IpAddr, tcp: &[u8]) -> Option<TcpSegment> {
+fn parse_tcp_segment(source: IpAddr, destination: IpAddr, tcp: Bytes) -> Option<TcpSegment> {
     if tcp.len() < 20 {
         return None;
     }
@@ -1331,11 +1666,7 @@ fn parse_tcp_segment(source: IpAddr, destination: IpAddr, tcp: &[u8]) -> Option<
         return None;
     }
     let flags = tcp[13];
-    let mss = if flags & SYN != 0 {
-        parse_mss(&tcp[20..header_len])
-    } else {
-        None
-    };
+    let options = parse_tcp_options(&tcp[20..header_len]);
     Some(TcpSegment {
         source: SocketAddr::new(source, u16::from_be_bytes([tcp[0], tcp[1]])),
         destination: SocketAddr::new(destination, u16::from_be_bytes([tcp[2], tcp[3]])),
@@ -1343,12 +1674,24 @@ fn parse_tcp_segment(source: IpAddr, destination: IpAddr, tcp: &[u8]) -> Option<
         acknowledgement: u32::from_be_bytes([tcp[8], tcp[9], tcp[10], tcp[11]]),
         flags,
         window: u16::from_be_bytes([tcp[14], tcp[15]]),
-        payload: tcp[header_len..].to_vec(),
-        mss,
+        payload: tcp.slice(header_len..),
+        mss: options.mss,
+        window_scale: options.window_scale,
+        sack_permitted: options.sack_permitted,
+        sack_blocks: options.sack_blocks,
     })
 }
 
-fn parse_mss(options: &[u8]) -> Option<u16> {
+#[derive(Default)]
+struct ParsedTcpOptions {
+    mss: Option<u16>,
+    window_scale: Option<u8>,
+    sack_permitted: bool,
+    sack_blocks: Vec<(u32, u32)>,
+}
+
+fn parse_tcp_options(options: &[u8]) -> ParsedTcpOptions {
+    let mut parsed = ParsedTcpOptions::default();
     let mut offset = 0usize;
     while offset < options.len() {
         let kind = options[offset];
@@ -1359,22 +1702,224 @@ fn parse_mss(options: &[u8]) -> Option<u16> {
             offset += 1;
             continue;
         }
-        let length = *options.get(offset + 1)? as usize;
+        let Some(length) = options.get(offset + 1).copied().map(usize::from) else {
+            break;
+        };
         if length < 2 || offset + length > options.len() {
             break;
         }
         if kind == 2 && length == 4 {
-            return Some(u16::from_be_bytes([
+            parsed.mss = Some(u16::from_be_bytes([
                 options[offset + 2],
                 options[offset + 3],
             ]));
+        } else if kind == 3 && length == 3 {
+            if let Some(shift) = options.get(offset + 2) {
+                parsed.window_scale = Some((*shift).min(14));
+            }
+        } else if kind == 4 && length == 2 {
+            parsed.sack_permitted = true;
+        } else if kind == 5 && length >= 10 && (length - 2).is_multiple_of(8) {
+            for block in options[offset + 2..offset + length].as_chunks::<8>().0 {
+                let start = u32::from_be_bytes([block[0], block[1], block[2], block[3]]);
+                let end = u32::from_be_bytes([block[4], block[5], block[6], block[7]]);
+                if seq_after(end, start) {
+                    parsed.sack_blocks.push((start, end));
+                }
+            }
         }
         offset += length;
     }
-    None
+    parsed
 }
 
-fn build_rst_for(key: &TcpKey, segment: &TcpSegment) -> Option<Vec<u8>> {
+fn scaled_window(raw: u16, scale: u8) -> u32 {
+    u32::from(raw) << u32::from(scale.min(14))
+}
+
+fn advertised_window() -> u16 {
+    (ADVERTISED_WINDOW >> RCV_WSCALE).min(u16::MAX as u32) as u16
+}
+
+fn note_rtt(connection: &mut Connection, sample: Duration) {
+    let sample = sample.clamp(Duration::from_millis(1), MAX_RTO);
+    match connection.srtt {
+        None => {
+            connection.srtt = Some(sample);
+            connection.rttvar = sample / 2;
+        }
+        Some(srtt) => {
+            let delta = sample.abs_diff(srtt);
+            connection.rttvar = (connection.rttvar * 3 + delta) / 4;
+            connection.srtt = Some((srtt * 7 + sample) / 8);
+        }
+    }
+    let srtt = connection.srtt.unwrap_or(INITIAL_RTO);
+    connection.rto = (srtt + connection.rttvar * 4).clamp(MIN_RTO, MAX_RTO);
+    connection.rto_backoff = 0;
+}
+
+fn current_rto(connection: &Connection) -> Duration {
+    connection
+        .rto
+        .saturating_mul(1u32 << connection.rto_backoff.min(6))
+        .min(MAX_BACKED_OFF_RTO)
+}
+
+fn note_timeout(connection: &mut Connection) {
+    connection.rto_backoff = connection.rto_backoff.saturating_add(1).min(6);
+    connection.dup_acks = 0;
+    connection.fast_recovery = false;
+}
+
+fn initial_cwnd(mss: usize) -> u32 {
+    (mss as u32)
+        .saturating_mul(INITIAL_CWND_PACKETS)
+        .clamp(4 * 1024, MAX_CWND)
+}
+
+fn note_ack(connection: &mut Connection, acked: u32) {
+    if acked == 0 {
+        return;
+    }
+    if connection.cwnd < connection.ssthresh {
+        connection.cwnd = connection.cwnd.saturating_add(acked);
+    } else {
+        let mss = connection.mss as u32;
+        let increment = mss.saturating_mul(mss) / connection.cwnd.max(1);
+        connection.cwnd = connection.cwnd.saturating_add(increment.max(1));
+    }
+    connection.cwnd = connection.cwnd.min(MAX_CWND);
+}
+
+fn merge_sack_blocks(connection: &mut Connection, blocks: &[(u32, u32)]) {
+    for &(start, end) in blocks {
+        if !seq_after(end, start) || connection.sacked.contains(&(start, end)) {
+            continue;
+        }
+        connection.sacked.push((start, end));
+    }
+    if connection.sacked.len() > MAX_SACK_BLOCKS {
+        let excess = connection.sacked.len() - MAX_SACK_BLOCKS;
+        connection.sacked.drain(..excess);
+    }
+}
+
+fn trim_sacked(connection: &mut Connection) {
+    let snd_una = connection.snd_una;
+    connection.sacked.retain_mut(|(start, end)| {
+        if seq_at_or_after(snd_una, *end) {
+            return false;
+        }
+        if seq_after(snd_una, *start) {
+            *start = snd_una;
+        }
+        true
+    });
+}
+
+fn fully_sacked(connection: &Connection, start: u32, end: u32) -> bool {
+    connection.sacked.iter().any(|&(sack_start, sack_end)| {
+        seq_at_or_after(start, sack_start) && seq_at_or_after(sack_end, end)
+    })
+}
+
+fn retransmit_first_missing(connection: &mut Connection, now: Instant) -> Option<Bytes> {
+    let mut candidate = *connection.unacked.first_key_value()?.0;
+    for (start, end) in sorted_sacked_ranges(connection) {
+        if end <= candidate {
+            continue;
+        }
+        if start > candidate {
+            break;
+        }
+        candidate = end;
+    }
+
+    let key = {
+        let mut segments = connection.unacked.range(candidate..);
+        match segments.next() {
+            Some((key, segment))
+                if !fully_sacked(connection, segment.sequence_start, segment.sequence_end) =>
+            {
+                *key
+            }
+            Some(_) => segments
+                .find(|(_, segment)| {
+                    !fully_sacked(connection, segment.sequence_start, segment.sequence_end)
+                })
+                .map(|(key, _)| *key)?,
+            None => {
+                let (key, segment) = connection.unacked.range(..candidate).next_back()?;
+                if fully_sacked(connection, segment.sequence_start, segment.sequence_end) {
+                    return None;
+                }
+                *key
+            }
+        }
+    };
+    let segment = connection.unacked.get_mut(&key)?;
+    if segment.retries >= MAX_RETRIES {
+        return None;
+    }
+    segment.retries += 1;
+    segment.sent_at = now;
+    Some(segment.packet.clone())
+}
+
+fn sorted_sacked_ranges(connection: &Connection) -> Vec<(u64, u64)> {
+    let mut ranges = connection
+        .sacked
+        .iter()
+        .filter_map(|&(start, end)| {
+            let start = extend_sequence(connection.snd_una_ext, start);
+            let end = extend_sequence(connection.snd_una_ext, end);
+            (end > start).then_some((start, end))
+        })
+        .collect::<Vec<_>>();
+    ranges.sort_unstable();
+    let mut merged: Vec<(u64, u64)> = Vec::with_capacity(ranges.len());
+    for (start, end) in ranges {
+        if let Some((_, last_end)) = merged.last_mut() {
+            if start <= *last_end {
+                *last_end = (*last_end).max(end);
+                continue;
+            }
+        }
+        merged.push((start, end));
+    }
+    merged
+}
+
+fn local_sack_blocks(out_of_order: &HashMap<u32, Bytes>, rcv_nxt: u32) -> Vec<(u32, u32)> {
+    let mut ranges = out_of_order
+        .iter()
+        .filter(|(_, data)| !data.is_empty())
+        .map(|(start, data)| (*start, start.wrapping_add(data.len() as u32)))
+        .collect::<Vec<_>>();
+    ranges.sort_by_key(|(start, _)| start.wrapping_sub(rcv_nxt));
+    let mut merged: Vec<(u32, u32)> = Vec::new();
+    for (start, end) in ranges {
+        let start_offset = start.wrapping_sub(rcv_nxt);
+        if start_offset >= (1u32 << 31) {
+            continue;
+        }
+        if let Some((_, last_end)) = merged.last_mut() {
+            let last_end_offset = last_end.wrapping_sub(rcv_nxt);
+            if start_offset <= last_end_offset {
+                if end.wrapping_sub(rcv_nxt) > last_end_offset {
+                    *last_end = end;
+                }
+                continue;
+            }
+        }
+        merged.push((start, end));
+    }
+    merged.truncate(3);
+    merged
+}
+
+fn build_rst_for(key: &TcpKey, segment: &TcpSegment) -> Option<Bytes> {
     if segment.flags & RST != 0 {
         return None;
     }
@@ -1402,89 +1947,168 @@ fn build_tcp_segment(
     flags: u8,
     payload: &[u8],
     mss: Option<u16>,
-) -> Vec<u8> {
-    let options = if flags & SYN != 0 {
+) -> Bytes {
+    build_tcp_segment_with_sack(key, sequence, acknowledgement, flags, payload, mss, &[])
+}
+
+fn build_tcp_segment_with_sack(
+    key: TcpKey,
+    sequence: u32,
+    acknowledgement: u32,
+    flags: u8,
+    payload: &[u8],
+    mss: Option<u16>,
+    sack_blocks: &[(u32, u32)],
+) -> Bytes {
+    build_tcp_segment_with_pool(
+        tcp_packet_pool(),
+        key,
+        sequence,
+        acknowledgement,
+        flags,
+        payload,
+        mss,
+        sack_blocks,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_tcp_segment_with_pool(
+    pool: &Arc<BufferPool>,
+    key: TcpKey,
+    sequence: u32,
+    acknowledgement: u32,
+    flags: u8,
+    payload: &[u8],
+    mss: Option<u16>,
+    sack_blocks: &[(u32, u32)],
+) -> Bytes {
+    let mut options = [0u8; 40];
+    let options_len = if flags & SYN != 0 {
         let mss = mss.unwrap_or(536);
-        vec![2, 4, (mss >> 8) as u8, mss as u8]
+        options[..12].copy_from_slice(&[
+            2,
+            4,
+            (mss >> 8) as u8,
+            mss as u8,
+            1,
+            3,
+            3,
+            RCV_WSCALE,
+            4,
+            2,
+            1,
+            1,
+        ]);
+        12
+    } else if sack_blocks.is_empty() {
+        0
     } else {
-        Vec::new()
+        let block_count = sack_blocks.len().min(3);
+        options[..4].copy_from_slice(&[1, 1, 5, (2 + block_count * 8) as u8]);
+        let mut offset = 4;
+        for (start, end) in sack_blocks.iter().take(block_count) {
+            options[offset..offset + 4].copy_from_slice(&start.to_be_bytes());
+            options[offset + 4..offset + 8].copy_from_slice(&end.to_be_bytes());
+            offset += 8;
+        }
+        while !offset.is_multiple_of(4) {
+            options[offset] = 1;
+            offset += 1;
+        }
+        offset
     };
-    let tcp_header_len = 20 + options.len();
+    let tcp_header_len = 20 + options_len;
     let tcp_len = tcp_header_len + payload.len();
-    let mut tcp = vec![0u8; tcp_len];
-    tcp[0..2].copy_from_slice(&key.local.port().to_be_bytes());
-    tcp[2..4].copy_from_slice(&key.remote.port().to_be_bytes());
-    tcp[4..8].copy_from_slice(&sequence.to_be_bytes());
-    tcp[8..12].copy_from_slice(&acknowledgement.to_be_bytes());
-    tcp[12] = ((tcp_header_len / 4) as u8) << 4;
-    tcp[13] = flags;
-    tcp[14..16].copy_from_slice(&ADVERTISED_WINDOW.to_be_bytes());
-    tcp[20..tcp_header_len].copy_from_slice(&options);
-    tcp[tcp_header_len..].copy_from_slice(payload);
-    let pseudo = pseudo_header(key.local.ip(), key.remote.ip(), tcp_len);
-    let mut checksum_input = pseudo;
-    checksum_input.extend_from_slice(&tcp);
-    let tcp_checksum = checksum(&checksum_input);
-    tcp[16..18].copy_from_slice(&tcp_checksum.to_be_bytes());
+    let Some((pseudo, pseudo_len)) = pseudo_header(key.local.ip(), key.remote.ip(), tcp_len) else {
+        return Bytes::new();
+    };
+    let ip_header_len = match (key.local.ip(), key.remote.ip()) {
+        (IpAddr::V4(_), IpAddr::V4(_)) => 20,
+        (IpAddr::V6(_), IpAddr::V6(_)) => 40,
+        _ => return Bytes::new(),
+    };
+    let total_len = ip_header_len + tcp_len;
+    if total_len > u16::MAX as usize {
+        return Bytes::new();
+    }
+    let mut packet = pool.acquire();
+    packet.resize(total_len);
+    {
+        let data = packet.as_mut_slice();
+        let tcp = &mut data[ip_header_len..];
+        tcp[0..2].copy_from_slice(&key.local.port().to_be_bytes());
+        tcp[2..4].copy_from_slice(&key.remote.port().to_be_bytes());
+        tcp[4..8].copy_from_slice(&sequence.to_be_bytes());
+        tcp[8..12].copy_from_slice(&acknowledgement.to_be_bytes());
+        tcp[12] = ((tcp_header_len / 4) as u8) << 4;
+        tcp[13] = flags;
+        tcp[14..16].copy_from_slice(&advertised_window().to_be_bytes());
+        tcp[20..tcp_header_len].copy_from_slice(&options[..options_len]);
+        tcp[tcp_header_len..].copy_from_slice(payload);
+    }
+    let tcp_checksum = checksum_parts(&[
+        &pseudo[..pseudo_len],
+        &packet.as_mut_slice()[ip_header_len..],
+    ]);
+    packet.as_mut_slice()[ip_header_len + 16..ip_header_len + 18]
+        .copy_from_slice(&tcp_checksum.to_be_bytes());
 
     match (key.local.ip(), key.remote.ip()) {
         (IpAddr::V4(source), IpAddr::V4(destination)) => {
-            let total_len = 20 + tcp_len;
-            let mut packet = vec![0u8; total_len];
-            packet[0] = 0x45;
-            packet[2..4].copy_from_slice(&(total_len as u16).to_be_bytes());
+            let data = packet.as_mut_slice();
+            data[0] = 0x45;
+            data[2..4].copy_from_slice(&(total_len as u16).to_be_bytes());
             let id = IP_ID.fetch_add(1, Ordering::Relaxed);
-            packet[4..6].copy_from_slice(&id.to_be_bytes());
-            packet[6..8].copy_from_slice(&0x4000u16.to_be_bytes());
-            packet[8] = 64;
-            packet[9] = 6;
-            packet[12..16].copy_from_slice(&source.octets());
-            packet[16..20].copy_from_slice(&destination.octets());
-            let header_checksum = checksum(&packet[..20]);
-            packet[10..12].copy_from_slice(&header_checksum.to_be_bytes());
-            packet[20..].copy_from_slice(&tcp);
-            packet
+            data[4..6].copy_from_slice(&id.to_be_bytes());
+            data[6..8].copy_from_slice(&0x4000u16.to_be_bytes());
+            data[8] = 64;
+            data[9] = 6;
+            data[12..16].copy_from_slice(&source.octets());
+            data[16..20].copy_from_slice(&destination.octets());
+            let header_checksum = checksum(&data[..20]);
+            data[10..12].copy_from_slice(&header_checksum.to_be_bytes());
         }
         (IpAddr::V6(source), IpAddr::V6(destination)) => {
-            let mut packet = vec![0u8; 40 + tcp_len];
-            packet[0] = 0x60;
-            packet[4..6].copy_from_slice(&(tcp_len as u16).to_be_bytes());
-            packet[6] = 6;
-            packet[7] = 64;
-            packet[8..24].copy_from_slice(&source.octets());
-            packet[24..40].copy_from_slice(&destination.octets());
-            packet[40..].copy_from_slice(&tcp);
-            packet
+            let data = packet.as_mut_slice();
+            data[0] = 0x60;
+            data[4..6].copy_from_slice(&(tcp_len as u16).to_be_bytes());
+            data[6] = 6;
+            data[7] = 64;
+            data[8..24].copy_from_slice(&source.octets());
+            data[24..40].copy_from_slice(&destination.octets());
         }
-        _ => Vec::new(),
+        _ => return Bytes::new(),
     }
+    packet.into_bytes()
 }
 
 fn valid_tcp_checksum(source: IpAddr, destination: IpAddr, tcp: &[u8]) -> bool {
-    let mut input = pseudo_header(source, destination, tcp.len());
-    input.extend_from_slice(tcp);
-    checksum(&input) == 0
+    let Some((pseudo, pseudo_len)) = pseudo_header(source, destination, tcp.len()) else {
+        return false;
+    };
+    checksum_parts(&[&pseudo[..pseudo_len], tcp]) == 0
 }
 
-fn pseudo_header(source: IpAddr, destination: IpAddr, tcp_len: usize) -> Vec<u8> {
-    let mut pseudo = Vec::with_capacity(40);
+fn pseudo_header(source: IpAddr, destination: IpAddr, tcp_len: usize) -> Option<([u8; 40], usize)> {
+    let mut pseudo = [0u8; 40];
     match (source, destination) {
         (IpAddr::V4(source), IpAddr::V4(destination)) => {
-            pseudo.extend_from_slice(&source.octets());
-            pseudo.extend_from_slice(&destination.octets());
-            pseudo.push(0);
-            pseudo.push(6);
-            pseudo.extend_from_slice(&(tcp_len as u16).to_be_bytes());
+            pseudo[..4].copy_from_slice(&source.octets());
+            pseudo[4..8].copy_from_slice(&destination.octets());
+            pseudo[9] = 6;
+            pseudo[10..12].copy_from_slice(&(tcp_len as u16).to_be_bytes());
+            Some((pseudo, 12))
         }
         (IpAddr::V6(source), IpAddr::V6(destination)) => {
-            pseudo.extend_from_slice(&source.octets());
-            pseudo.extend_from_slice(&destination.octets());
-            pseudo.extend_from_slice(&(tcp_len as u32).to_be_bytes());
-            pseudo.extend_from_slice(&[0, 0, 0, 6]);
+            pseudo[..16].copy_from_slice(&source.octets());
+            pseudo[16..32].copy_from_slice(&destination.octets());
+            pseudo[32..36].copy_from_slice(&(tcp_len as u32).to_be_bytes());
+            pseudo[39] = 6;
+            Some((pseudo, 40))
         }
-        _ => {}
+        _ => None,
     }
-    pseudo
 }
 
 fn random_u32() -> u32 {
@@ -1505,6 +2129,11 @@ fn seq_after(left: u32, right: u32) -> bool {
 
 fn seq_at_or_after(left: u32, right: u32) -> bool {
     left == right || seq_after(left, right)
+}
+
+fn extend_sequence(base: u64, sequence: u32) -> u64 {
+    let delta = (sequence.wrapping_sub(base as u32) as i32) as i64;
+    (base as i64 + delta) as u64
 }
 
 #[cfg(test)]
@@ -1548,7 +2177,7 @@ mod tests {
         acknowledgement: u32,
         flags: u8,
         payload: &[u8],
-    ) -> Vec<u8> {
+    ) -> Bytes {
         build_tcp_segment(
             TcpKey {
                 local: key.remote,
@@ -1560,6 +2189,58 @@ mod tests {
             payload,
             (flags & SYN != 0).then_some(1200),
         )
+    }
+
+    fn from_peer_with_sack(key: TcpKey, acknowledgement: u32, sack_blocks: &[(u32, u32)]) -> Bytes {
+        build_tcp_segment_with_sack(
+            TcpKey {
+                local: key.remote,
+                remote: key.local,
+            },
+            1001,
+            acknowledgement,
+            ACK,
+            &[],
+            None,
+            sack_blocks,
+        )
+    }
+
+    fn connected_forwarder() -> (Forwarder, TcpKey) {
+        let transport = TestTransport::new(1200);
+        let (mut forwarder, _commands, _commands_tx) = test_forwarder(transport, Vec::new());
+        let (reply, _response) = oneshot::channel();
+        let packets = forwarder.handle_command(NetworkCommand::Dial {
+            target: "100.96.0.2:443".to_string(),
+            reply,
+        });
+        let syn = parse_tcp_packet(&packets[0]).unwrap();
+        let key = TcpKey {
+            local: syn.source,
+            remote: syn.destination,
+        };
+        let synack = from_peer(key, 1000, syn.sequence.wrapping_add(1), SYN | ACK, &[]);
+        forwarder.handle_packet(synack);
+        (forwarder, key)
+    }
+
+    fn queue_segments(
+        forwarder: &mut Forwarder,
+        key: TcpKey,
+        values: &[(u8, usize)],
+    ) -> Vec<Bytes> {
+        let connection = forwarder.connections.get_mut(&key).unwrap();
+        connection.mss = 100;
+        connection.snd_window = 1024 * 1024;
+        connection.cwnd = 1024 * 1024;
+        for (value, length) in values {
+            queue_send_data(connection, Bytes::from(vec![*value; *length]));
+        }
+        forwarder
+            .service_connection(key)
+            .iter()
+            .map(|packet| parse_tcp_packet(packet).unwrap().payload)
+            .collect()
     }
 
     #[test]
@@ -1576,6 +2257,26 @@ mod tests {
         assert_eq!(segment.acknowledgement, 200);
         assert_eq!(segment.flags, SYN | ACK);
         assert_eq!(segment.mss, Some(1200));
+        assert_eq!(segment.window_scale, Some(RCV_WSCALE));
+        assert!(segment.sack_permitted);
+    }
+
+    #[test]
+    fn packet_buffers_return_to_the_pool_after_transmission() {
+        let pool = BufferPool::new(4, 128);
+        let key = TcpKey {
+            local: "100.96.0.3:8080".parse().unwrap(),
+            remote: "100.96.0.2:40000".parse().unwrap(),
+        };
+        let packet =
+            build_tcp_segment_with_pool(&pool, key, 100, 200, PSH | ACK, b"pooled", None, &[]);
+        assert_eq!(pool.available(), 0);
+        drop(packet);
+        assert_eq!(pool.available(), 1);
+        let reused =
+            build_tcp_segment_with_pool(&pool, key, 101, 201, PSH | ACK, b"again", None, &[]);
+        assert_eq!(pool.available(), 0);
+        assert_eq!(parse_tcp_packet(&reused).unwrap().payload, &b"again"[..]);
     }
 
     #[test]
@@ -1586,8 +2287,73 @@ mod tests {
         };
         let packet = build_tcp_segment(key, 7, 9, PSH | ACK, b"hello", None);
         let segment = parse_tcp_packet(&packet).unwrap();
-        assert_eq!(segment.payload, b"hello");
+        assert_eq!(segment.payload, &b"hello"[..]);
         assert_eq!(segment.flags, PSH | ACK);
+    }
+
+    #[test]
+    fn parsed_payload_keeps_the_packet_slice() {
+        let key = TcpKey {
+            local: "100.96.0.3:8080".parse().unwrap(),
+            remote: "100.96.0.2:40000".parse().unwrap(),
+        };
+        let packet = build_tcp_segment(key, 1, 2, PSH | ACK, b"slice", None);
+        let expected = packet[packet.len() - b"slice".len()..].as_ptr();
+        let segment = parse_tcp_packet_bytes(&packet).unwrap();
+        assert_eq!(&segment.payload[..], b"slice");
+        assert_eq!(segment.payload.as_ptr(), expected);
+    }
+
+    #[tokio::test]
+    async fn send_queue_tracks_queued_bytes() {
+        let (mut forwarder, key) = connected_forwarder();
+        let connection = forwarder.connections.get_mut(&key).unwrap();
+        connection.mss = 4;
+        connection.snd_window = 1024;
+        connection.cwnd = 1024;
+        queue_send_data(connection, Bytes::from_static(b"abcdef"));
+        assert_eq!(connection.queued_bytes, 6);
+
+        let packets = forwarder.service_connection(key);
+        assert_eq!(packets.len(), 2);
+        let payloads = packets
+            .iter()
+            .map(|packet| parse_tcp_packet(packet).unwrap().payload)
+            .collect::<Vec<_>>();
+        assert_eq!(payloads.iter().map(Bytes::len).sum::<usize>(), 6);
+        assert_eq!(forwarder.connections.get(&key).unwrap().queued_bytes, 0);
+    }
+
+    #[tokio::test]
+    async fn out_of_order_index_tracks_duplicates_and_bytes() {
+        let (mut forwarder, key) = connected_forwarder();
+        let acknowledgement = {
+            let connection = forwarder.connections.get_mut(&key).unwrap();
+            connection.rcv_nxt = 1001;
+            connection.snd_una
+        };
+
+        let later = from_peer(key, 1004, acknowledgement, PSH | ACK, b"xyz");
+        forwarder.handle_packet(later.clone());
+        {
+            let connection = forwarder.connections.get(&key).unwrap();
+            assert_eq!(connection.out_of_order.len(), 1);
+            assert_eq!(connection.out_of_order_bytes, 3);
+            assert!(connection.out_of_order.contains_key(&1004));
+        }
+
+        forwarder.handle_packet(later);
+        assert_eq!(
+            forwarder.connections.get(&key).unwrap().out_of_order_bytes,
+            3
+        );
+
+        let first = from_peer(key, 1001, acknowledgement, PSH | ACK, b"abc");
+        forwarder.handle_packet(first);
+        let connection = forwarder.connections.get(&key).unwrap();
+        assert!(connection.out_of_order.is_empty());
+        assert_eq!(connection.out_of_order_bytes, 0);
+        assert_eq!(connection.rcv_nxt, 1007);
     }
 
     #[test]
@@ -1596,7 +2362,7 @@ mod tests {
             local: "100.96.0.3:8080".parse().unwrap(),
             remote: "100.96.0.2:40000".parse().unwrap(),
         };
-        let mut packet = build_tcp_segment(key, 1, 2, ACK, b"payload", None);
+        let mut packet = build_tcp_segment(key, 1, 2, ACK, b"payload", None).to_vec();
         let last = packet.len() - 1;
         packet[last] ^= 0x80;
         assert!(parse_tcp_packet(&packet).is_none());
@@ -1607,6 +2373,122 @@ mod tests {
         assert!(seq_after(1, u32::MAX));
         assert!(!seq_after(u32::MAX, 1));
         assert!(seq_at_or_after(5, 5));
+    }
+
+    #[test]
+    fn extended_sequences_order_segments_across_wraparound() {
+        let base = u64::from(u32::MAX);
+        let first = extend_sequence(base, u32::MAX);
+        let second = extend_sequence(base, 1);
+        assert_eq!(first, base);
+        assert_eq!(second, base + 2);
+        assert!(second > first);
+    }
+
+    #[test]
+    fn parses_sack_blocks_from_ack() {
+        let key = TcpKey {
+            local: "100.96.0.3:8080".parse().unwrap(),
+            remote: "100.96.0.2:40000".parse().unwrap(),
+        };
+        let packet = build_tcp_segment_with_sack(key, 1, 2, ACK, &[], None, &[(10, 20), (20, 30)]);
+        let segment = parse_tcp_packet(&packet).unwrap();
+        assert_eq!(segment.sack_blocks, vec![(10, 20), (20, 30)]);
+    }
+
+    #[test]
+    fn merges_adjacent_receive_sack_blocks() {
+        let out_of_order = HashMap::from([
+            (1006, Bytes::from(vec![0; 5])),
+            (1001, Bytes::from(vec![0; 5])),
+        ]);
+        let ranges = local_sack_blocks(&out_of_order, 1001);
+        assert_eq!(ranges, vec![(1001, 1011)]);
+    }
+
+    #[tokio::test]
+    async fn rtt_estimator_updates_rto_and_timeout_backoff() {
+        let (mut forwarder, key) = connected_forwarder();
+        let connection = forwarder.connections.get_mut(&key).unwrap();
+        assert!(current_rto(connection) >= MIN_RTO);
+
+        connection.srtt = None;
+        connection.rttvar = INITIAL_RTO / 2;
+        connection.rto = INITIAL_RTO;
+        note_rtt(connection, Duration::from_millis(100));
+        assert_eq!(connection.srtt, Some(Duration::from_millis(100)));
+        assert!(connection.rto >= Duration::from_millis(250));
+        let sampled_rto = connection.rto;
+
+        note_timeout(connection);
+        assert_eq!(current_rto(connection), sampled_rto * 2);
+        note_timeout(connection);
+        assert_eq!(current_rto(connection), sampled_rto * 4);
+    }
+
+    #[tokio::test]
+    async fn three_duplicate_acks_fast_retransmit_first_segment() {
+        let (mut forwarder, key) = connected_forwarder();
+        let payloads = queue_segments(&mut forwarder, key, &[(1, 100), (2, 100), (3, 100)]);
+        assert_eq!(payloads.len(), 3);
+        let acknowledgement = forwarder.connections.get(&key).unwrap().snd_una;
+
+        assert!(forwarder
+            .handle_packet(from_peer_with_sack(key, acknowledgement, &[]))
+            .is_empty());
+        assert!(forwarder
+            .handle_packet(from_peer_with_sack(key, acknowledgement, &[]))
+            .is_empty());
+        let packets = forwarder.handle_packet(from_peer_with_sack(key, acknowledgement, &[]));
+        assert_eq!(packets.len(), 1);
+        assert_eq!(parse_tcp_packet(&packets[0]).unwrap().payload, payloads[0]);
+        assert!(forwarder.connections.get(&key).unwrap().fast_recovery);
+    }
+
+    #[tokio::test]
+    async fn sack_guided_fast_retransmit_skips_received_segment() {
+        let (mut forwarder, key) = connected_forwarder();
+        let payloads = queue_segments(&mut forwarder, key, &[(1, 100), (2, 100), (3, 100)]);
+        assert_eq!(payloads.len(), 3);
+        let connection = forwarder.connections.get(&key).unwrap();
+        let acknowledgement = connection.snd_una;
+        let first_end = connection.unacked.first_key_value().unwrap().1.sequence_end;
+
+        for _ in 0..2 {
+            assert!(forwarder
+                .handle_packet(from_peer_with_sack(
+                    key,
+                    acknowledgement,
+                    &[(acknowledgement, first_end)],
+                ))
+                .is_empty());
+        }
+        let packets = forwarder.handle_packet(from_peer_with_sack(
+            key,
+            acknowledgement,
+            &[(acknowledgement, first_end)],
+        ));
+        assert_eq!(packets.len(), 1);
+        assert_eq!(parse_tcp_packet(&packets[0]).unwrap().payload, payloads[1]);
+    }
+
+    #[tokio::test]
+    async fn retransmission_timeout_backs_off_congestion_window() {
+        let (mut forwarder, key) = connected_forwarder();
+        queue_segments(&mut forwarder, key, &[(1, 100), (2, 100)]);
+        let (cwnd_before, rto) = {
+            let connection = forwarder.connections.get_mut(&key).unwrap();
+            let rto = current_rto(connection);
+            connection.unacked.values_mut().next().unwrap().sent_at =
+                Instant::now() - rto - Duration::from_millis(1);
+            (connection.cwnd, rto)
+        };
+        let packets = forwarder.handle_tick();
+        assert_eq!(packets.len(), 1);
+        let connection = forwarder.connections.get(&key).unwrap();
+        assert!(connection.cwnd < cwnd_before);
+        assert_eq!(connection.rto_backoff, 1);
+        assert_eq!(current_rto(connection), rto * 2);
     }
 
     #[tokio::test]
@@ -1627,11 +2509,15 @@ mod tests {
         };
 
         let synack = from_peer(key, 1000, syn.sequence.wrapping_add(1), SYN | ACK, &[]);
-        let packets = forwarder.handle_packet(&synack);
+        let packets = forwarder.handle_packet(synack);
         assert_eq!(packets.len(), 1);
         let ack = parse_tcp_packet(&packets[0]).unwrap();
         assert_eq!(ack.flags, ACK);
         assert_eq!(ack.acknowledgement, 1001);
+        assert_eq!(
+            forwarder.connections.get(&key).unwrap().snd_window,
+            u32::from(advertised_window())
+        );
 
         let mut stream = response.await.unwrap().unwrap();
         stream.write_all(b"hello").await.unwrap();
@@ -1642,7 +2528,7 @@ mod tests {
         let packets = forwarder.handle_command(command);
         assert_eq!(packets.len(), 1);
         let outgoing = parse_tcp_packet(&packets[0]).unwrap();
-        assert_eq!(outgoing.payload, b"hello");
+        assert_eq!(outgoing.payload, &b"hello"[..]);
 
         let data_ack = from_peer(
             key,
@@ -1653,7 +2539,7 @@ mod tests {
             ACK,
             &[],
         );
-        forwarder.handle_packet(&data_ack);
+        forwarder.handle_packet(data_ack);
         let incoming = from_peer(
             key,
             1001,
@@ -1663,7 +2549,7 @@ mod tests {
             PSH | ACK,
             b"world",
         );
-        let packets = forwarder.handle_packet(&incoming);
+        let packets = forwarder.handle_packet(incoming);
         assert_eq!(parse_tcp_packet(&packets[0]).unwrap().acknowledgement, 1006);
         let mut received = [0u8; 5];
         tokio::time::timeout(Duration::from_secs(1), stream.read_exact(&mut received))
@@ -1681,7 +2567,7 @@ mod tests {
             FIN | ACK,
             &[],
         );
-        let packets = forwarder.handle_packet(&fin);
+        let packets = forwarder.handle_packet(fin);
         assert_eq!(parse_tcp_packet(&packets[0]).unwrap().acknowledgement, 1007);
         let mut eof = [0u8; 1];
         assert_eq!(
@@ -1710,7 +2596,7 @@ mod tests {
                 remote: syn.destination,
             })
             .unwrap();
-        connection.unacked.front_mut().unwrap().sent_at = Instant::now() - RETRANSMIT_AFTER;
+        connection.unacked.values_mut().next().unwrap().sent_at = Instant::now() - INITIAL_RTO;
         let packets = forwarder.handle_tick();
         assert_eq!(packets.len(), 1);
         let retransmitted = parse_tcp_packet(&packets[0]).unwrap();
@@ -1733,12 +2619,12 @@ mod tests {
             remote: syn.destination,
         };
         let synack = from_peer(key, 1000, syn.sequence.wrapping_add(1), SYN | ACK, &[]);
-        forwarder.handle_packet(&synack);
+        forwarder.handle_packet(synack);
 
         let data = from_peer(key, 1001, syn.sequence.wrapping_add(1), PSH | ACK, b"abc");
-        let packets = forwarder.handle_packet(&data);
+        let packets = forwarder.handle_packet(data.clone());
         assert_eq!(parse_tcp_packet(&packets[0]).unwrap().acknowledgement, 1004);
-        let packets = forwarder.handle_packet(&data);
+        let packets = forwarder.handle_packet(data);
         assert_eq!(parse_tcp_packet(&packets[0]).unwrap().acknowledgement, 1004);
     }
 
@@ -1757,13 +2643,13 @@ mod tests {
             remote: syn.destination,
         };
         let synack = from_peer(key, 1000, syn.sequence.wrapping_add(1), SYN | ACK, &[]);
-        forwarder.handle_packet(&synack);
+        forwarder.handle_packet(synack);
 
         let acknowledgement = {
             let connection = forwarder.connections.get_mut(&key).unwrap();
             connection.snd_window = 0;
             connection.mss = 100;
-            connection.send_queue.extend(std::iter::repeat_n(7u8, 150));
+            queue_send_data(connection, Bytes::from(vec![7u8; 150]));
             connection.snd_nxt
         };
         let update = TcpSegment {
@@ -1773,8 +2659,11 @@ mod tests {
             acknowledgement,
             flags: ACK,
             window: 1000,
-            payload: Vec::new(),
+            payload: Bytes::new(),
             mss: None,
+            window_scale: None,
+            sack_permitted: false,
+            sack_blocks: Vec::new(),
         };
         let packets = forwarder.handle_segment(key, update);
         let payloads = packets
@@ -1782,7 +2671,7 @@ mod tests {
             .map(|packet| parse_tcp_packet(packet).unwrap().payload)
             .filter(|payload| !payload.is_empty())
             .collect::<Vec<_>>();
-        assert_eq!(payloads.iter().map(Vec::len).sum::<usize>(), 150);
+        assert_eq!(payloads.iter().map(Bytes::len).sum::<usize>(), 150);
         assert!(payloads.iter().all(|payload| payload.len() <= 100));
     }
 
@@ -1795,14 +2684,14 @@ mod tests {
         let key = *forwarder.connections.keys().next().unwrap();
         let connection = forwarder.connections.get_mut(&key).unwrap();
 
-        deliver_local(connection, b"early");
+        deliver_local(connection, Bytes::from_static(b"early"));
         connection.remote_fin = true;
         let (tx, mut receiver) = mpsc::unbounded_channel();
         connection.local_tx = Some(tx);
         flush_pending_local(connection);
 
         match receiver.try_recv().unwrap() {
-            LocalCommand::Data(data) => assert_eq!(data, b"early"),
+            LocalCommand::Data(data) => assert_eq!(data, &b"early"[..]),
             LocalCommand::Close => panic!("close arrived before buffered payload"),
         }
         assert!(matches!(receiver.try_recv().unwrap(), LocalCommand::Close));
@@ -1823,13 +2712,13 @@ mod tests {
             remote: syn.destination,
         };
         let synack = from_peer(key, 1000, syn.sequence.wrapping_add(1), SYN | ACK, &[]);
-        forwarder.handle_packet(&synack);
+        forwarder.handle_packet(synack);
 
         {
             let connection = forwarder.connections.get_mut(&key).unwrap();
             connection.snd_window = 0;
-            connection.send_queue.push_back(1);
-            connection.last_probe = Instant::now() - RETRANSMIT_AFTER;
+            queue_send_data(connection, Bytes::from_static(&[1]));
+            connection.last_probe = Instant::now() - INITIAL_RTO;
         }
         let packets = forwarder.handle_tick();
         let probe = packets
@@ -1865,7 +2754,7 @@ mod tests {
             &[],
             Some(100),
         );
-        forwarder.handle_packet(&synack);
+        forwarder.handle_packet(synack);
         let mut stream = response.await.unwrap().unwrap();
         stream.write_all(&vec![7u8; 250]).await.unwrap();
         let command = tokio::time::timeout(Duration::from_secs(1), commands.recv())
@@ -1878,7 +2767,7 @@ mod tests {
             .iter()
             .map(|packet| parse_tcp_packet(packet).unwrap().payload)
             .collect::<Vec<_>>();
-        assert_eq!(payloads.iter().map(Vec::len).sum::<usize>(), 250);
+        assert_eq!(payloads.iter().map(Bytes::len).sum::<usize>(), 250);
         assert!(payloads.iter().all(|payload| payload.len() <= 100));
     }
 
@@ -1919,13 +2808,29 @@ mod tests {
             remote: "100.96.0.2:40000".parse().unwrap(),
         };
         let syn = from_peer(key, 500, 0, SYN, b"");
-        let response = forwarder.handle_packet(&syn);
+        let response = forwarder.handle_packet(syn.clone());
         assert_eq!(response.len(), 1);
         let synack = parse_tcp_packet(&response[0]).unwrap();
         assert_eq!(synack.flags, SYN | ACK);
         assert_eq!(synack.acknowledgement, 501);
 
-        let duplicate = forwarder.handle_packet(&syn);
+        let duplicate = forwarder.handle_packet(syn);
         assert_eq!(duplicate, response);
+    }
+
+    #[test]
+    fn l4_backoff_grows_and_success_resets_it() {
+        assert_eq!(l4_backoff(1), Duration::from_secs(5));
+        assert_eq!(l4_backoff(2), Duration::from_secs(15));
+        assert_eq!(l4_backoff(3), Duration::from_secs(60));
+        assert_eq!(l4_backoff(9), Duration::from_secs(60));
+
+        let health = L4Health::new(Duration::from_millis(20));
+        assert!(health.claim_probe());
+        assert!(!health.claim_probe());
+        health.record_failure();
+        assert!(!health.claim_probe());
+        health.record_success();
+        assert!(health.claim_probe());
     }
 }

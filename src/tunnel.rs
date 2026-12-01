@@ -1,15 +1,19 @@
 use crate::capsule;
 use crate::hooks;
 use crate::keys::Identity;
-use crate::masque::{DatagramTransport, IpConnection};
+use crate::masque::{DatagramTransport, DialOptions, IpConnection, TransportHealth};
 use crate::tun::IpDevice;
 use crate::{log_info, log_warn};
 use std::net::SocketAddr;
+use std::sync::Arc;
 use std::time::Duration;
 
 pub struct TunnelOptions {
     pub sni: String,
     pub endpoint: SocketAddr,
+    pub endpoints: Vec<SocketAddr>,
+    pub fallback_endpoints: Vec<SocketAddr>,
+    pub transport_health: Arc<TransportHealth>,
     pub pinned_key: Option<Vec<u8>>,
     pub keepalive: Duration,
     pub initial_packet_size: u16,
@@ -38,14 +42,18 @@ pub async fn maintain(identity: &Identity, options: &TunnelOptions, device: &mut
         }
 
         log_info!("Establishing MASQUE connection to {}", options.endpoint);
-        let tunnel = IpConnection::dial_with_mode(
-            identity,
-            &options.sni,
-            options.pinned_key.clone(),
-            options.endpoint,
-            options.keepalive,
-            options.initial_packet_size,
-            options.http2,
+        let tunnel = IpConnection::dial_with_fallback(
+            DialOptions {
+                identity,
+                server_name: &options.sni,
+                pinned: options.pinned_key.clone(),
+                keepalive: options.keepalive,
+                initial_packet_size: options.initial_packet_size,
+                http2: options.http2,
+            },
+            &options.endpoints,
+            &options.fallback_endpoints,
+            &options.transport_health,
         )
         .await;
         let tunnel = match tunnel {

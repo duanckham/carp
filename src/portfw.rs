@@ -1,5 +1,4 @@
-use crate::dns::InTunnelDns;
-use crate::masque::relay_stream;
+use crate::dns::Resolver;
 use crate::tcp::TunnelClient;
 use crate::{log_info, log_warn, Result};
 use std::net::IpAddr;
@@ -87,7 +86,7 @@ fn join_authority(host: &str, port: u16) -> Result<String> {
     Ok(format!("{host}:{port}"))
 }
 
-async fn resolve_remote(host: &str, port: u16, dns: Option<&InTunnelDns>) -> Result<String> {
+async fn resolve_remote(host: &str, port: u16, dns: Option<&Resolver>) -> Result<String> {
     let host = host.trim_start_matches('[').trim_end_matches(']');
     if host.parse::<IpAddr>().is_ok() {
         return join_authority(host, port);
@@ -107,7 +106,7 @@ async fn resolve_remote(host: &str, port: u16, dns: Option<&InTunnelDns>) -> Res
 
 pub async fn start_local(
     client: Arc<TunnelClient>,
-    dns: Option<Arc<InTunnelDns>>,
+    dns: Option<Arc<Resolver>>,
     mapping: PortMapping,
 ) -> Result<()> {
     let bind = join_authority(&mapping.bind, mapping.local_port)?;
@@ -116,12 +115,13 @@ pub async fn start_local(
     log_info!("Local forwarding: listening on {bind}, forwarding to {target}");
     loop {
         let (mut local, peer) = listener.accept().await?;
+        let _ = local.set_nodelay(true);
         let client = client.clone();
         let target = target.clone();
         tokio::spawn(async move {
             match client.dial(&target).await {
                 Ok(mut remote) => {
-                    if let Err(err) = relay_stream(&mut local, &mut remote).await {
+                    if let Err(err) = remote.relay(&mut local).await {
                         log_warn!("portfw {peer} -> {target}: {err}");
                     }
                 }

@@ -1,10 +1,13 @@
+use crate::buffer::BufferPool;
 use crate::capsule::{self, Capsule};
 use crate::{log_warn, Result};
-use bytes::{Buf, BytesMut};
+use bytes::{Bytes, BytesMut};
+use std::borrow::Cow;
 use std::collections::VecDeque;
+use std::io::IoSlice;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadHalf, WriteHalf};
 use tokio::sync::{mpsc, Mutex};
 
@@ -13,6 +16,12 @@ const CLIENT_STREAM_ID: u32 = 1;
 const MAX_FRAME_SIZE: usize = 16_384;
 const MAX_HEADER_BLOCK: usize = 1 << 20;
 const MAX_CAPSULE_BUFFER: usize = 16 << 20;
+const MAX_DATA_BATCH_BYTES: usize = 256 * 1024;
+
+fn h2_frame_pool() -> &'static Arc<BufferPool> {
+    static POOL: OnceLock<Arc<BufferPool>> = OnceLock::new();
+    POOL.get_or_init(|| BufferPool::new(64, MAX_FRAME_SIZE))
+}
 
 const FRAME_DATA: u8 = 0x00;
 const FRAME_HEADERS: u8 = 0x01;
@@ -38,7 +47,7 @@ const ERROR_CANCEL: u32 = 0x08;
 pub const MAX_PACKET_SIZE: usize = 65_535;
 
 enum Command {
-    Data(Vec<u8>),
+    Data(Bytes),
     Control(Vec<u8>),
     AddConnectionWindow(i64),
     AddStreamWindow(i64),
@@ -47,7 +56,7 @@ enum Command {
 
 pub struct H2Connection {
     commands: mpsc::Sender<Command>,
-    datagrams: Mutex<mpsc::Receiver<Vec<u8>>>,
+    datagrams: Mutex<mpsc::Receiver<Bytes>>,
     capsules: Mutex<mpsc::Receiver<Capsule>>,
     closed: Arc<AtomicBool>,
 }
@@ -86,7 +95,7 @@ impl H2Connection {
         let mut stream_window = INITIAL_WINDOW;
         let mut peer_initial_stream_window = INITIAL_WINDOW;
         let mut pending_control = Vec::new();
-        let mut early_data = Vec::new();
+        let mut early_data = BytesMut::new();
         let mut hpack = HpackDecoder::default();
         let (status, early_data_ended) = loop {
             let frame = read_frame(&mut stream).await?;
@@ -113,13 +122,14 @@ impl H2Connection {
                 }
                 FRAME_HEADERS if frame.stream_id == CLIENT_STREAM_ID => {
                     let block = read_header_block(&mut stream, frame.payload, frame.flags).await?;
-                    let fields = decode_fields_with(&block, &mut hpack)?;
-                    let status = fields
-                        .iter()
-                        .find(|(name, _)| name == ":status")
-                        .and_then(|(_, value)| value.as_deref())
-                        .and_then(|value| value.parse::<u16>().ok())
-                        .ok_or("HTTP/2 response is missing a decodable :status")?;
+                    let mut status = None;
+                    hpack.decode_fields_each(&block, |(name, value)| {
+                        if name == ":status" {
+                            status = value.as_deref().and_then(|value| value.parse::<u16>().ok());
+                        }
+                        Ok(())
+                    })?;
+                    let status = status.ok_or("HTTP/2 response is missing a decodable :status")?;
                     if (100..200).contains(&status) {
                         if frame.flags & FLAG_END_STREAM != 0 {
                             return Err(
@@ -169,7 +179,7 @@ impl H2Connection {
             datagram_tx,
             capsule_tx,
             ReaderStartup {
-                early_data,
+                early_data: early_data.freeze(),
                 early_data_ended,
                 peer_initial_stream_window,
                 hpack,
@@ -200,16 +210,15 @@ impl H2Connection {
             )
             .into());
         }
-        let mut value = Vec::with_capacity(packet.len() + 2);
-        crate::varint::put(&mut value, 0);
-        value.extend_from_slice(packet);
-        let capsule = capsule::encode(0, &value);
+        // Cloudflare's HTTP/2 CONNECT-IP framing carries the IP packet
+        // directly, unlike HTTP/3 datagrams which prefix it with context IDs.
+        let capsule = capsule::encode(0, packet);
         self.commands
-            .try_send(Command::Data(capsule))
+            .try_send(Command::Data(Bytes::from(capsule)))
             .map_err(|_| "HTTP/2 send queue is full or closed".into())
     }
 
-    pub async fn recv_packet(&self) -> Result<Vec<u8>> {
+    pub async fn recv_packet(&self) -> Result<Bytes> {
         self.datagrams
             .lock()
             .await
@@ -233,73 +242,197 @@ impl H2Connection {
 }
 
 async fn writer_loop<S>(
-    mut write: WriteHalf<S>,
+    write: WriteHalf<S>,
+    commands: mpsc::Receiver<Command>,
+    connection_window: i64,
+    stream_window: i64,
+    closed: Arc<AtomicBool>,
+) where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    writer_loop_io(write, commands, connection_window, stream_window, closed).await;
+}
+
+async fn writer_loop_io<W>(
+    mut write: W,
     mut commands: mpsc::Receiver<Command>,
     mut connection_window: i64,
     mut stream_window: i64,
     closed: Arc<AtomicBool>,
 ) where
-    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    W: AsyncWrite + Unpin,
 {
-    let mut pending = VecDeque::<Vec<u8>>::new();
+    let mut pending_data = VecDeque::<Bytes>::new();
+    let mut pending_control = Vec::new();
+    let mut data_batch = Vec::<(Bytes, [u8; 9])>::new();
     loop {
-        if connection_window > 0 && stream_window > 0 {
-            while let Some(front) = pending.front_mut() {
-                let allowance = connection_window.min(stream_window) as usize;
-                if allowance == 0 {
+        let mut close = false;
+        loop {
+            match commands.try_recv() {
+                Ok(command) => {
+                    if apply_command(
+                        command,
+                        &mut pending_data,
+                        &mut pending_control,
+                        &mut connection_window,
+                        &mut stream_window,
+                    ) {
+                        close = true;
+                        break;
+                    }
+                }
+                Err(mpsc::error::TryRecvError::Empty) => break,
+                Err(mpsc::error::TryRecvError::Disconnected) => {
+                    close = true;
                     break;
                 }
-                let length = front.len().min(MAX_FRAME_SIZE).min(allowance);
-                let chunk = front.drain(..length).collect::<Vec<_>>();
-                if front.is_empty() {
-                    pending.pop_front();
-                }
-                if let Err(err) =
-                    write_all_frame(&mut write, &frame(FRAME_DATA, 0, CLIENT_STREAM_ID, &chunk))
-                        .await
-                {
-                    log_warn!("HTTP/2 writer stopped: {err}");
-                    closed.store(true, Ordering::Relaxed);
-                    return;
-                }
-                connection_window -= length as i64;
-                stream_window -= length as i64;
             }
         }
+        let closing = close;
 
-        match commands.recv().await {
-            Some(Command::Data(data)) => pending.push_back(data),
-            Some(Command::Control(bytes)) => {
-                if let Err(err) = write_all_frame(&mut write, &bytes).await {
-                    log_warn!("HTTP/2 writer stopped: {err}");
-                    closed.store(true, Ordering::Relaxed);
-                    return;
-                }
+        data_batch.clear();
+        plan_data_batch(
+            &mut data_batch,
+            &mut pending_data,
+            &mut connection_window,
+            &mut stream_window,
+        );
+        let mut bufs = Vec::with_capacity(1 + data_batch.len() * 2);
+        if !pending_control.is_empty() {
+            bufs.push(IoSlice::new(&pending_control));
+        }
+        for (payload, header) in &data_batch {
+            bufs.push(IoSlice::new(header));
+            bufs.push(IoSlice::new(payload));
+        }
+        if !bufs.is_empty() {
+            if let Err(err) = write_all_vectored(&mut write, &mut bufs).await {
+                log_warn!("HTTP/2 writer stopped: {err}");
+                closed.store(true, Ordering::Relaxed);
+                return;
             }
-            Some(Command::AddConnectionWindow(increment)) => {
-                connection_window = connection_window.saturating_add(increment);
-            }
-            Some(Command::AddStreamWindow(increment)) => {
-                stream_window = stream_window.saturating_add(increment);
-            }
-            Some(Command::Close) | None => {
-                let reset = frame(
-                    FRAME_RST_STREAM,
-                    0,
-                    CLIENT_STREAM_ID,
-                    &ERROR_CANCEL.to_be_bytes(),
-                );
-                let _ = write_all_frame(&mut write, &reset).await;
-                let _ = write.shutdown().await;
+            if let Err(err) = write.flush().await {
+                log_warn!("HTTP/2 writer stopped: {err}");
                 closed.store(true, Ordering::Relaxed);
                 return;
             }
         }
+        pending_control.clear();
+        if closing {
+            close_stream(&mut write, closed).await;
+            return;
+        }
+        if !pending_data.is_empty() && connection_window > 0 && stream_window > 0 {
+            continue;
+        }
+
+        if let Some(command) = commands.recv().await {
+            if apply_command(
+                command,
+                &mut pending_data,
+                &mut pending_control,
+                &mut connection_window,
+                &mut stream_window,
+            ) {
+                close_stream(&mut write, closed).await;
+                return;
+            }
+        } else {
+            close_stream(&mut write, closed).await;
+            return;
+        }
     }
 }
 
+fn apply_command(
+    command: Command,
+    pending_data: &mut VecDeque<Bytes>,
+    pending_control: &mut Vec<u8>,
+    connection_window: &mut i64,
+    stream_window: &mut i64,
+) -> bool {
+    match command {
+        Command::Data(data) => {
+            if !data.is_empty() {
+                pending_data.push_back(data);
+            }
+            false
+        }
+        Command::Control(bytes) => {
+            pending_control.extend_from_slice(&bytes);
+            false
+        }
+        Command::AddConnectionWindow(increment) => {
+            *connection_window = connection_window.saturating_add(increment);
+            false
+        }
+        Command::AddStreamWindow(increment) => {
+            *stream_window = stream_window.saturating_add(increment);
+            false
+        }
+        Command::Close => true,
+    }
+}
+
+fn plan_data_batch(
+    batch: &mut Vec<(Bytes, [u8; 9])>,
+    pending: &mut VecDeque<Bytes>,
+    connection_window: &mut i64,
+    stream_window: &mut i64,
+) {
+    let mut batch_bytes = 0usize;
+    while batch_bytes < MAX_DATA_BATCH_BYTES {
+        let allowance = (*connection_window).min(*stream_window);
+        if allowance <= 0 {
+            break;
+        }
+        let Some(front) = pending.front_mut() else {
+            break;
+        };
+        let length = front
+            .len()
+            .min(MAX_FRAME_SIZE)
+            .min(allowance as usize)
+            .min(MAX_DATA_BATCH_BYTES - batch_bytes);
+        if length == 0 {
+            if front.is_empty() {
+                pending.pop_front();
+                continue;
+            }
+            break;
+        }
+        let payload = front.split_to(length);
+        if front.is_empty() {
+            pending.pop_front();
+        }
+        batch.push((
+            payload,
+            frame_header(FRAME_DATA, 0, CLIENT_STREAM_ID, length),
+        ));
+        batch_bytes += length;
+        *connection_window -= length as i64;
+        *stream_window -= length as i64;
+    }
+}
+
+async fn close_stream<W>(write: &mut W, closed: Arc<AtomicBool>)
+where
+    W: AsyncWrite + Unpin,
+{
+    let reset = frame(
+        FRAME_RST_STREAM,
+        0,
+        CLIENT_STREAM_ID,
+        &ERROR_CANCEL.to_be_bytes(),
+    );
+    let _ = write_all_frame(write, &reset).await;
+    let _ = write.flush().await;
+    let _ = write.shutdown().await;
+    closed.store(true, Ordering::Relaxed);
+}
+
 struct ReaderStartup {
-    early_data: Vec<u8>,
+    early_data: Bytes,
     early_data_ended: bool,
     peer_initial_stream_window: i64,
     hpack: HpackDecoder,
@@ -308,7 +441,7 @@ struct ReaderStartup {
 async fn reader_loop<S>(
     mut read: ReadHalf<S>,
     commands: mpsc::Sender<Command>,
-    datagrams: mpsc::Sender<Vec<u8>>,
+    datagrams: mpsc::Sender<Bytes>,
     capsules: mpsc::Sender<Capsule>,
     startup: ReaderStartup,
     closed: Arc<AtomicBool>,
@@ -323,7 +456,7 @@ async fn reader_loop<S>(
     } = startup;
     let mut capsule_buffer = BytesMut::new();
     if !early_data.is_empty()
-        && !process_capsules(&early_data, &mut capsule_buffer, &datagrams, &capsules).await
+        && !process_capsules(early_data, &mut capsule_buffer, &datagrams, &capsules)
     {
         closed.store(true, Ordering::Relaxed);
         return;
@@ -349,7 +482,7 @@ async fn reader_loop<S>(
                     closed.store(true, Ordering::Relaxed);
                     return;
                 };
-                if decode_fields_with(&block, &mut hpack).is_err() {
+                if hpack.decode_fields_each(&block, |(_, _)| Ok(())).is_err() {
                     closed.store(true, Ordering::Relaxed);
                     return;
                 }
@@ -360,13 +493,12 @@ async fn reader_loop<S>(
             }
             FRAME_DATA => {
                 if frame.stream_id == CLIENT_STREAM_ID {
-                    if !process_capsules(&frame.payload, &mut capsule_buffer, &datagrams, &capsules)
-                        .await
+                    let amount = frame.payload.len() as i64;
+                    if !process_capsules(frame.payload, &mut capsule_buffer, &datagrams, &capsules)
                     {
                         closed.store(true, Ordering::Relaxed);
                         return;
                     }
-                    let amount = frame.payload.len() as i64;
                     let _ = commands
                         .send(Command::Control(window_update_frame(0, amount)))
                         .await;
@@ -429,46 +561,64 @@ async fn reader_loop<S>(
     }
 }
 
-async fn process_capsules(
-    data: &[u8],
+fn process_capsules(
+    mut data: Bytes,
     buffer: &mut BytesMut,
-    datagrams: &mpsc::Sender<Vec<u8>>,
+    datagrams: &mpsc::Sender<Bytes>,
     capsules: &mpsc::Sender<Capsule>,
 ) -> bool {
     if buffer.len().saturating_add(data.len()) > MAX_CAPSULE_BUFFER {
         return false;
     }
-    buffer.extend_from_slice(data);
-    loop {
-        let Some((capsule, used)) = capsule::decode(buffer) else {
-            return true;
-        };
-        buffer.advance(used);
-        if capsule.kind == 0 {
-            let Ok((context, offset)) = crate::varint::get(&capsule.value) else {
-                continue;
+    if buffer.is_empty() {
+        while !data.is_empty() {
+            let Some((capsule, used)) = capsule::decode_bytes(data.clone()) else {
+                buffer.extend_from_slice(&data);
+                return true;
             };
-            if context != 0 {
-                continue;
-            }
-            if datagrams
-                .try_send(capsule.value[offset..].to_vec())
-                .is_err()
-            {
+            data = data.slice(used..);
+            if !dispatch_capsule(capsule, datagrams, capsules) {
                 return false;
             }
-        } else if capsules.try_send(capsule).is_err() {
+        }
+        return true;
+    }
+    buffer.extend_from_slice(&data);
+    while let Some(capsule) = capsule::decode_owned(buffer) {
+        if !dispatch_capsule(capsule, datagrams, capsules) {
             return false;
         }
     }
+    true
+}
+
+fn dispatch_capsule(
+    capsule: Capsule,
+    datagrams: &mpsc::Sender<Bytes>,
+    capsules: &mpsc::Sender<Capsule>,
+) -> bool {
+    if capsule.kind == 0 {
+        // HTTP/2 CONNECT-IP capsules contain the IP packet without a
+        // context-id prefix.
+        if datagrams.try_send(capsule.value).is_err() {
+            return false;
+        }
+    } else if capsules.try_send(capsule).is_err() {
+        return false;
+    }
+    true
 }
 
 async fn read_header_block<R: AsyncReadExt + Unpin>(
     read: &mut R,
-    first: Vec<u8>,
+    first: Bytes,
     mut flags: u8,
-) -> Result<Vec<u8>> {
-    let mut block = first;
+) -> Result<Bytes> {
+    if flags & FLAG_END_HEADERS != 0 {
+        return Ok(first);
+    }
+    let mut block = BytesMut::with_capacity(first.len());
+    block.extend_from_slice(&first);
     while flags & FLAG_END_HEADERS == 0 {
         if block.len() > MAX_HEADER_BLOCK {
             return Err("HTTP/2 response header block is too large".into());
@@ -483,14 +633,14 @@ async fn read_header_block<R: AsyncReadExt + Unpin>(
     if block.len() > MAX_HEADER_BLOCK {
         return Err("HTTP/2 response header block is too large".into());
     }
-    Ok(block)
+    Ok(block.freeze())
 }
 
 struct Frame {
     kind: u8,
     flags: u8,
     stream_id: u32,
-    payload: Vec<u8>,
+    payload: Bytes,
 }
 
 async fn read_frame<R: AsyncReadExt + Unpin>(read: &mut R) -> Result<Frame> {
@@ -500,34 +650,75 @@ async fn read_frame<R: AsyncReadExt + Unpin>(read: &mut R) -> Result<Frame> {
     if len > MAX_FRAME_SIZE * 64 {
         return Err("HTTP/2 frame exceeds size limit".into());
     }
-    let mut payload = vec![0u8; len];
-    read.read_exact(&mut payload).await?;
+    let mut payload = h2_frame_pool().acquire();
+    {
+        let mut limited = read.take(len as u64);
+        while payload.len() < len {
+            if limited.read_buf(payload.as_mut_buf()).await? == 0 {
+                return Err("HTTP/2 frame ended unexpectedly".into());
+            }
+        }
+    }
+    payload.truncate(len);
     Ok(Frame {
         kind: header[3],
         flags: header[4],
         stream_id: u32::from_be_bytes([header[5], header[6], header[7], header[8]]) & 0x7fff_ffff,
-        payload,
+        payload: payload.into_bytes(),
     })
 }
 
-async fn write_all_frame<S>(write: &mut WriteHalf<S>, bytes: &[u8]) -> std::io::Result<()>
+async fn write_all_frame<W>(write: &mut W, bytes: &[u8]) -> std::io::Result<()>
 where
-    S: AsyncWrite + Unpin,
+    W: AsyncWrite + Unpin,
 {
-    write.write_all(bytes).await?;
-    write.flush().await
+    write.write_all(bytes).await
+}
+
+async fn write_all_vectored<W>(write: &mut W, bufs: &mut [IoSlice<'_>]) -> std::io::Result<()>
+where
+    W: AsyncWrite + Unpin,
+{
+    let mut start = 0usize;
+    while start < bufs.len() {
+        let written = std::future::poll_fn(|cx| {
+            std::pin::Pin::new(&mut *write).poll_write_vectored(cx, &bufs[start..])
+        })
+        .await?;
+        if written == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WriteZero,
+                "HTTP/2 writer made no progress",
+            ));
+        }
+        let mut remaining = written;
+        while start < bufs.len() && remaining >= bufs[start].len() {
+            remaining -= bufs[start].len();
+            start += 1;
+        }
+        if remaining != 0 && start < bufs.len() {
+            bufs[start].advance(remaining);
+        }
+    }
+    Ok(())
 }
 
 fn frame(kind: u8, flags: u8, stream_id: u32, payload: &[u8]) -> Vec<u8> {
     let len = payload.len();
     let mut out = Vec::with_capacity(9 + len);
-    out.push((len >> 16) as u8);
-    out.push((len >> 8) as u8);
-    out.push(len as u8);
-    out.push(kind);
-    out.push(flags);
-    out.extend_from_slice(&(stream_id & 0x7fff_ffff).to_be_bytes());
+    out.extend_from_slice(&frame_header(kind, flags, stream_id, len));
     out.extend_from_slice(payload);
+    out
+}
+
+fn frame_header(kind: u8, flags: u8, stream_id: u32, len: usize) -> [u8; 9] {
+    let mut out = [0u8; 9];
+    out[0] = (len >> 16) as u8;
+    out[1] = (len >> 8) as u8;
+    out[2] = len as u8;
+    out[3] = kind;
+    out[4] = flags;
+    out[5..9].copy_from_slice(&(stream_id & 0x7fff_ffff).to_be_bytes());
     out
 }
 
@@ -660,52 +851,71 @@ fn get_prefixed_int(buf: &[u8], prefix_bits: u8) -> Option<(u64, usize)> {
 #[cfg(test)]
 fn decode_fields(buf: &[u8]) -> Result<Vec<(String, Option<String>)>> {
     let mut decoder = HpackDecoder::default();
-    decode_fields_with(buf, &mut decoder)
+    Ok(decode_fields_with(buf, &mut decoder)?
+        .into_iter()
+        .map(|(name, value)| (name.into_owned(), value.map(Cow::into_owned)))
+        .collect())
 }
 
-fn decode_fields_with(
-    buf: &[u8],
+type HeaderField<'a> = (Cow<'a, str>, Option<Cow<'a, str>>);
+
+#[cfg(test)]
+fn decode_fields_with<'a>(
+    buf: &'a [u8],
     decoder: &mut HpackDecoder,
-) -> Result<Vec<(String, Option<String>)>> {
+) -> Result<Vec<HeaderField<'a>>> {
     let mut fields = Vec::new();
-    let mut offset = 0usize;
-    while offset < buf.len() {
-        let first = buf[offset];
-        if first & 0x80 != 0 {
-            let (index, used) =
-                get_prefixed_int(&buf[offset..], 7).ok_or("malformed HPACK indexed field")?;
-            offset += used;
-            fields.push(decoder.lookup(index.checked_sub(1).ok_or("HPACK index zero")?)?);
-        } else if first & 0x40 != 0 {
-            let (index, used) =
-                get_prefixed_int(&buf[offset..], 6).ok_or("malformed HPACK literal field")?;
-            offset += used;
-            let (name, value, used) = decode_literal(&buf[offset..], decoder, index)?;
-            offset += used;
-            decoder.insert(name.clone(), value.clone());
-            fields.push((name, value));
-        } else if first & 0x20 != 0 {
-            let (size, used) =
-                get_prefixed_int(&buf[offset..], 5).ok_or("malformed HPACK table update")?;
-            offset += used;
-            decoder.resize(size as usize)?;
-        } else {
-            let (index, used) =
-                get_prefixed_int(&buf[offset..], 4).ok_or("malformed HPACK literal field")?;
-            offset += used;
-            let (name, value, used) = decode_literal(&buf[offset..], decoder, index)?;
-            offset += used;
-            fields.push((name, value));
-        }
-    }
+    decoder.decode_fields_each(buf, |field| {
+        fields.push(field);
+        Ok(())
+    })?;
     Ok(fields)
 }
 
-fn decode_literal(
-    buf: &[u8],
+impl HpackDecoder {
+    fn decode_fields_each<'a, F>(&mut self, buf: &'a [u8], mut on_field: F) -> Result<()>
+    where
+        F: FnMut(HeaderField<'a>) -> Result<()>,
+    {
+        let mut offset = 0usize;
+        while offset < buf.len() {
+            let first = buf[offset];
+            if first & 0x80 != 0 {
+                let (index, used) =
+                    get_prefixed_int(&buf[offset..], 7).ok_or("malformed HPACK indexed field")?;
+                offset += used;
+                on_field(self.lookup(index.checked_sub(1).ok_or("HPACK index zero")?)?)?;
+            } else if first & 0x40 != 0 {
+                let (index, used) =
+                    get_prefixed_int(&buf[offset..], 6).ok_or("malformed HPACK literal field")?;
+                offset += used;
+                let (name, value, used) = decode_literal(&buf[offset..], self, index)?;
+                offset += used;
+                self.insert(name.to_string(), value.as_ref().map(ToString::to_string));
+                on_field((name, value))?;
+            } else if first & 0x20 != 0 {
+                let (size, used) =
+                    get_prefixed_int(&buf[offset..], 5).ok_or("malformed HPACK table update")?;
+                offset += used;
+                self.resize(size as usize)?;
+            } else {
+                let (index, used) =
+                    get_prefixed_int(&buf[offset..], 4).ok_or("malformed HPACK literal field")?;
+                offset += used;
+                let (name, value, used) = decode_literal(&buf[offset..], self, index)?;
+                offset += used;
+                on_field((name, value))?;
+            }
+        }
+        Ok(())
+    }
+}
+
+fn decode_literal<'a>(
+    buf: &'a [u8],
     decoder: &HpackDecoder,
     index: u64,
-) -> Result<(String, Option<String>, usize)> {
+) -> Result<(Cow<'a, str>, Option<Cow<'a, str>>, usize)> {
     let (name, used_name) = if index == 0 {
         let (name, used) = get_string(buf).ok_or("malformed HPACK header name")?;
         (name.unwrap_or_default(), used)
@@ -718,7 +928,7 @@ fn decode_literal(
     Ok((name, value, used_name + used_value))
 }
 
-fn get_string(buf: &[u8]) -> Option<(Option<String>, usize)> {
+fn get_string<'a>(buf: &'a [u8]) -> Option<(Option<Cow<'a, str>>, usize)> {
     let huffman = *buf.first()? & 0x80 != 0;
     let (len, header) = get_prefixed_int(buf, 7)?;
     let len = usize::try_from(len).ok()?;
@@ -726,9 +936,9 @@ fn get_string(buf: &[u8]) -> Option<(Option<String>, usize)> {
     let raw = buf.get(header..end)?;
     Some((
         if huffman {
-            Some(crate::huffman::decode(raw)?)
+            Some(Cow::Owned(crate::huffman::decode(raw)?))
         } else {
-            Some(String::from_utf8_lossy(raw).into_owned())
+            Some(String::from_utf8_lossy(raw))
         },
         end,
     ))
@@ -751,14 +961,19 @@ impl Default for HpackDecoder {
 }
 
 impl HpackDecoder {
-    fn lookup(&self, index: u64) -> Result<(String, Option<String>)> {
+    fn lookup<'a>(&self, index: u64) -> Result<(Cow<'a, str>, Option<Cow<'a, str>>)> {
         let index = usize::try_from(index).map_err(|_| "HPACK index is too large")?;
         if let Some((name, value)) = HPACK_STATIC_TABLE.get(index) {
-            return Ok(((*name).to_string(), Some((*value).to_string())));
+            return Ok((Cow::Borrowed(*name), Some(Cow::Borrowed(*value))));
         }
         self.dynamic
             .get(index.saturating_sub(HPACK_STATIC_TABLE.len()))
-            .cloned()
+            .map(|(name, value)| {
+                (
+                    Cow::Owned(name.clone()),
+                    value.as_ref().map(|value| Cow::Owned(value.clone())),
+                )
+            })
             .ok_or_else(|| "HPACK dynamic index is out of range".into())
     }
 
@@ -861,6 +1076,7 @@ const HPACK_STATIC_TABLE: &[(&str, &str)] = &[
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
 
     #[test]
     fn encodes_a_request_and_decodes_a_static_status() {
@@ -897,6 +1113,204 @@ mod tests {
     }
 
     #[test]
+    fn non_huffman_hpack_fields_borrow_the_block() {
+        let mut block = vec![0x00];
+        put_string(&mut block, "x-test", 7);
+        put_string(&mut block, "value", 7);
+        let mut decoder = HpackDecoder::default();
+        let fields = decode_fields_with(&block, &mut decoder).unwrap();
+        assert!(matches!(fields[0].0, Cow::Borrowed("x-test")));
+        let value = fields[0].1.as_ref().unwrap();
+        assert!(matches!(value, Cow::Borrowed("value")));
+        let value_ptr = value.as_ptr() as usize;
+        let block_start = block.as_ptr() as usize;
+        assert!((block_start..block_start + block.len()).contains(&value_ptr));
+    }
+
+    struct VectoredWriter {
+        bytes: Vec<u8>,
+        calls: usize,
+        chunk: usize,
+    }
+
+    impl AsyncWrite for VectoredWriter {
+        fn poll_write(
+            mut self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            buf: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            self.calls += 1;
+            let take = self.chunk.min(buf.len());
+            self.bytes.extend_from_slice(&buf[..take]);
+            std::task::Poll::Ready(Ok(take))
+        }
+
+        fn poll_write_vectored(
+            mut self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            bufs: &[IoSlice<'_>],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            self.calls += 1;
+            let mut written = 0;
+            for buf in bufs {
+                if written == self.chunk {
+                    break;
+                }
+                let take = (self.chunk - written).min(buf.len());
+                self.bytes.extend_from_slice(&buf[..take]);
+                written += take;
+            }
+            std::task::Poll::Ready(Ok(written))
+        }
+
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn vectored_write_handles_partial_writes() {
+        let mut writer = VectoredWriter {
+            bytes: Vec::new(),
+            calls: 0,
+            chunk: 3,
+        };
+        let header = b"hd";
+        let payload = b"payload";
+        let mut bufs = [IoSlice::new(header), IoSlice::new(payload)];
+        write_all_vectored(&mut writer, &mut bufs).await.unwrap();
+        assert_eq!(writer.bytes, b"hdpayload");
+        assert!(writer.calls > 1);
+    }
+
+    #[derive(Clone, Default)]
+    struct SharedWriterState {
+        bytes: Arc<std::sync::Mutex<Vec<u8>>>,
+        writes: Arc<std::sync::atomic::AtomicUsize>,
+        flushes: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    struct SharedWriter(SharedWriterState);
+
+    impl AsyncWrite for SharedWriter {
+        fn poll_write(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            buf: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            self.0.writes.fetch_add(1, Ordering::Relaxed);
+            self.0.bytes.lock().unwrap().extend_from_slice(buf);
+            std::task::Poll::Ready(Ok(buf.len()))
+        }
+
+        fn poll_write_vectored(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            bufs: &[IoSlice<'_>],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            self.0.writes.fetch_add(1, Ordering::Relaxed);
+            let mut bytes = self.0.bytes.lock().unwrap();
+            let mut written = 0;
+            for buf in bufs {
+                bytes.extend_from_slice(buf);
+                written += buf.len();
+            }
+            std::task::Poll::Ready(Ok(written))
+        }
+
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            self.0.flushes.fetch_add(1, Ordering::Relaxed);
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn writer_batches_control_and_data_frames() {
+        let state = SharedWriterState::default();
+        let writer = SharedWriter(state.clone());
+        let (commands, command_rx) = mpsc::channel(8);
+        let closed = Arc::new(AtomicBool::new(false));
+        let task = tokio::spawn(writer_loop_io(writer, command_rx, 1 << 20, 1 << 20, closed));
+        commands
+            .send(Command::Data(Bytes::from_static(b"one")))
+            .await
+            .unwrap();
+        commands.send(Command::Control(ack_frame())).await.unwrap();
+        commands
+            .send(Command::Data(Bytes::from_static(b"two")))
+            .await
+            .unwrap();
+
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while state.writes.load(Ordering::Relaxed) == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(state.writes.load(Ordering::Relaxed), 1);
+        assert_eq!(state.flushes.load(Ordering::Relaxed), 1);
+
+        let bytes = state.bytes.lock().unwrap().clone();
+        assert_eq!(bytes.len(), 9 + 9 + 3 + 9 + 3);
+        assert_eq!(bytes[3], FRAME_SETTINGS);
+        assert_eq!(bytes[9 + 3], FRAME_DATA);
+        assert_eq!(&bytes[9 + 9..9 + 12], b"one");
+        assert_eq!(&bytes[9 + 9 + 3 + 9..], b"two");
+
+        commands.send(Command::Close).await.unwrap();
+        task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn writer_drains_data_beyond_one_batch_without_new_commands() {
+        let state = SharedWriterState::default();
+        let writer = SharedWriter(state.clone());
+        let (commands, command_rx) = mpsc::channel(2);
+        let closed = Arc::new(AtomicBool::new(false));
+        let task = tokio::spawn(writer_loop_io(writer, command_rx, 1 << 20, 1 << 20, closed));
+        let payload = MAX_DATA_BATCH_BYTES + 100;
+        commands
+            .send(Command::Data(Bytes::from(vec![7u8; payload])))
+            .await
+            .unwrap();
+
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while state.writes.load(Ordering::Relaxed) < 2 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(state.writes.load(Ordering::Relaxed), 2);
+        assert_eq!(state.flushes.load(Ordering::Relaxed), 2);
+        assert!(state.bytes.lock().unwrap().len() > payload);
+
+        commands.send(Command::Close).await.unwrap();
+        task.await.unwrap();
+    }
+
+    #[test]
     fn parses_settings_and_window_updates() {
         let mut payload = Vec::new();
         payload.extend_from_slice(&SETTINGS_INITIAL_WINDOW_SIZE.to_be_bytes());
@@ -911,13 +1325,28 @@ mod tests {
 
     #[test]
     fn builds_and_reads_a_capsule() {
-        let mut value = Vec::new();
-        crate::varint::put(&mut value, 0);
-        value.extend_from_slice(b"packet");
-        let raw = capsule::encode(0, &value);
+        let raw = capsule::encode(0, b"packet");
         let (decoded, used) = capsule::decode(&raw).unwrap();
         assert_eq!(used, raw.len());
         assert_eq!(decoded.kind, 0);
+        assert_eq!(&decoded.value[..], b"packet");
+    }
+
+    #[tokio::test]
+    async fn inbound_capsules_keep_the_frame_payload_slice() {
+        let raw = Bytes::from(capsule::encode(0, b"packet"));
+        let expected = raw[raw.len() - b"packet".len()..].as_ptr();
+        let (datagrams, mut received) = mpsc::channel(1);
+        let (capsules, _capsule_rx) = mpsc::channel(1);
+        assert!(process_capsules(
+            raw,
+            &mut BytesMut::new(),
+            &datagrams,
+            &capsules
+        ));
+        let datagram = received.recv().await.unwrap();
+        assert_eq!(&datagram[..], b"packet");
+        assert_eq!(datagram.as_ptr(), expected);
     }
 
     #[tokio::test]
@@ -956,9 +1385,7 @@ mod tests {
                     let (capsule, used) = capsule::decode(&incoming.payload).unwrap();
                     assert_eq!(used, incoming.payload.len());
                     assert_eq!(capsule.kind, 0);
-                    let (context, offset) = crate::varint::get(&capsule.value).unwrap();
-                    assert_eq!(context, 0);
-                    assert_eq!(&capsule.value[offset..], b"packet");
+                    assert_eq!(&capsule.value[..], b"packet");
                     server
                         .write_all(&frame(FRAME_DATA, 0, CLIENT_STREAM_ID, &incoming.payload))
                         .await
@@ -982,7 +1409,7 @@ mod tests {
                 .await
                 .unwrap()
                 .unwrap();
-        assert_eq!(echoed, b"packet");
+        assert_eq!(&echoed[..], b"packet");
         connection.close("done");
         peer.await.unwrap();
     }

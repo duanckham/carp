@@ -1,3 +1,4 @@
+use bytes::Bytes;
 use carp::http_proxy::{self, HttpProxyOptions};
 use carp::keys::Identity;
 use carp::masque::Proxy;
@@ -28,17 +29,16 @@ fn server_tls(identity: &Identity) -> Arc<rustls::ServerConfig> {
     Arc::new(config)
 }
 
-async fn read_frame(recv: &mut RecvStream) -> Option<(u64, Vec<u8>)> {
-    let mut buf = Vec::new();
+async fn read_frame(recv: &mut RecvStream, buf: &mut Vec<u8>) -> Option<(u64, Vec<u8>)> {
     loop {
-        if let Ok((kind, kind_len)) = varint::get(&buf) {
+        if let Ok((kind, kind_len)) = varint::get(buf) {
             if let Ok((len, len_len)) = varint::get(&buf[kind_len..]) {
                 let len = len as usize;
-                if buf.len() >= kind_len + len_len + len {
-                    return Some((
-                        kind,
-                        buf[kind_len + len_len..kind_len + len_len + len].to_vec(),
-                    ));
+                let frame_len = kind_len + len_len + len;
+                if buf.len() >= frame_len {
+                    let payload = buf[kind_len + len_len..frame_len].to_vec();
+                    buf.drain(..frame_len);
+                    return Some((kind, payload));
                 }
             }
         }
@@ -72,8 +72,10 @@ async fn start_h3_proxy(identity: &Identity) -> (Endpoint, SocketAddr) {
             let conn = incoming.await.unwrap();
             tokio::spawn(async move {
                 while let Ok((mut send, mut recv)) = conn.accept_bi().await {
+                    let mut frame_buffer = Vec::new();
                     tokio::spawn(async move {
-                        let Some((kind, block)) = read_frame(&mut recv).await else {
+                        let Some((kind, block)) = read_frame(&mut recv, &mut frame_buffer).await
+                        else {
                             return;
                         };
                         assert_eq!(kind, 0x01);
@@ -84,32 +86,36 @@ async fn start_h3_proxy(identity: &Identity) -> (Endpoint, SocketAddr) {
                             .and_then(|field| field.value.clone())
                             .unwrap();
                         assert!(fields.iter().any(|field| field.name == ":method"));
-                        let mut tcp = tokio::net::TcpStream::connect(&authority).await.unwrap();
+                        let mut tcp = tokio::net::TcpStream::connect(authority.as_ref())
+                            .await
+                            .unwrap();
                         write_frame(&mut send, 0x01, &qpack::encode_status(200)).await;
-                        let mut buf = vec![0u8; 8192];
-                        loop {
-                            tokio::select! {
-                                frame = read_frame(&mut recv) => {
-                                    match frame {
-                                        Some((0, data)) => {
-                                            if tcp.write_all(&data).await.is_err() {
-                                                break;
-                                            }
-                                        }
-                                        Some(_) => {}
-                                        None => break,
-                                    }
-                                }
-                                read = tcp.read(&mut buf) => {
-                                    match read {
-                                        Ok(0) | Err(_) => break,
-                                        Ok(n) => {
-                                            write_frame(&mut send, 0x00, &buf[..n]).await;
+                        let (mut tcp_read, mut tcp_write) = tcp.split();
+                        let h3_to_tcp = async move {
+                            loop {
+                                match read_frame(&mut recv, &mut frame_buffer).await {
+                                    Some((0, data)) => {
+                                        if tcp_write.write_all(&data).await.is_err() {
+                                            break;
                                         }
                                     }
+                                    Some(_) => {}
+                                    None => break,
                                 }
                             }
-                        }
+                            let _ = tcp_write.shutdown().await;
+                        };
+                        let tcp_to_h3 = async move {
+                            let mut buf = vec![0u8; 8192];
+                            loop {
+                                match tcp_read.read(&mut buf).await {
+                                    Ok(0) | Err(_) => break,
+                                    Ok(n) => write_frame(&mut send, 0x00, &buf[..n]).await,
+                                }
+                            }
+                            let _ = send.finish();
+                        };
+                        tokio::join!(h3_to_tcp, tcp_to_h3);
                     });
                 }
             });
@@ -141,6 +147,18 @@ async fn start_echo() -> SocketAddr {
     addr
 }
 
+async fn start_sink(expected: usize) -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut received = vec![0u8; expected];
+        stream.read_exact(&mut received).await.unwrap();
+        stream.write_all(b"ok").await.unwrap();
+    });
+    addr
+}
+
 async fn proxy_to(endpoint: SocketAddr) -> Arc<Proxy> {
     let identity = Identity::generate().unwrap();
     Arc::new(
@@ -166,10 +184,7 @@ async fn socks5_connect_reaches_target_through_http3() {
             bind: socks_addr,
             username: String::new(),
             password: String::new(),
-            resolve_locally: true,
             dns: None,
-            local_dns: None,
-            system_dns: false,
             udp: None,
         },
     ));
@@ -202,6 +217,67 @@ async fn socks5_connect_reaches_target_through_http3() {
 }
 
 #[tokio::test]
+async fn socks5_large_transfer_uses_bidirectional_relay() {
+    let server = Identity::generate().unwrap();
+    let (_endpoint, h3_addr) = start_h3_proxy(&server).await;
+    let echo = start_echo().await;
+    let proxy = proxy_to(h3_addr).await;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let socks_addr = listener.local_addr().unwrap();
+    tokio::spawn(socks5::serve_on(
+        listener,
+        TunnelClient::l4(proxy),
+        SocksOptions {
+            bind: socks_addr,
+            username: String::new(),
+            password: String::new(),
+            dns: None,
+            udp: None,
+        },
+    ));
+
+    let mut client = tokio::net::TcpStream::connect(socks_addr).await.unwrap();
+    client.write_all(&[5, 1, 0]).await.unwrap();
+    let mut reply = [0u8; 2];
+    client.read_exact(&mut reply).await.unwrap();
+    assert_eq!(reply, [5, 0]);
+
+    let mut request = vec![5, 1, 0, 1];
+    request.extend_from_slice(
+        &echo
+            .ip()
+            .to_string()
+            .parse::<std::net::Ipv4Addr>()
+            .unwrap()
+            .octets(),
+    );
+    request.extend_from_slice(&echo.port().to_be_bytes());
+    client.write_all(&request).await.unwrap();
+    let mut reply = [0u8; 10];
+    client.read_exact(&mut reply).await.unwrap();
+    assert_eq!(reply[1], 0);
+
+    let payload = (0..2 * 1024 * 1024)
+        .map(|offset| (offset % 241) as u8)
+        .collect::<Vec<_>>();
+    let expected = payload.clone();
+    let mut echoed = vec![0u8; payload.len()];
+    let (mut read, mut write) = client.into_split();
+    let writer = tokio::spawn(async move { write.write_all(&payload).await });
+    tokio::time::timeout(Duration::from_secs(10), read.read_exact(&mut echoed))
+        .await
+        .expect("timed out reading the echoed SOCKS payload")
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(10), writer)
+        .await
+        .expect("timed out writing the SOCKS payload")
+        .unwrap()
+        .unwrap();
+    assert_eq!(echoed, expected);
+}
+
+#[tokio::test]
 async fn http_connect_reaches_target_through_http3() {
     let server = Identity::generate().unwrap();
     let (_endpoint, h3_addr) = start_h3_proxy(&server).await;
@@ -217,10 +293,7 @@ async fn http_connect_reaches_target_through_http3() {
             bind: http_addr,
             username: String::new(),
             password: String::new(),
-            resolve_locally: true,
             dns: None,
-            local_dns: None,
-            system_dns: false,
         },
     ));
 
@@ -271,10 +344,7 @@ async fn http_forward_request_reaches_target_through_http3() {
             bind: http_addr,
             username: String::new(),
             password: String::new(),
-            resolve_locally: true,
             dns: None,
-            local_dns: None,
-            system_dns: false,
         },
     ));
 
@@ -288,4 +358,54 @@ async fn http_forward_request_reaches_target_through_http3() {
     let response = String::from_utf8_lossy(&response);
     assert!(response.starts_with("HTTP/1.1 200 OK"));
     assert!(response.ends_with("ok"));
+}
+
+#[tokio::test]
+async fn large_transfer_uses_the_direct_l4_stream() {
+    let server = Identity::generate().unwrap();
+    let (_endpoint, h3_addr) = start_h3_proxy(&server).await;
+    let echo = start_echo().await;
+    let proxy = proxy_to(h3_addr).await;
+    let stream = TunnelClient::l4(proxy)
+        .dial(&echo.to_string())
+        .await
+        .unwrap();
+
+    let payload = (0..2 * 1024 * 1024)
+        .map(|offset| (offset % 251) as u8)
+        .collect::<Vec<_>>();
+    let mut echoed = vec![0u8; payload.len()];
+    let (mut read, mut write) = tokio::io::split(stream);
+    let expected = payload.clone();
+    let writer = tokio::spawn(async move { write.write_all(&payload).await });
+    tokio::time::timeout(Duration::from_secs(10), read.read_exact(&mut echoed))
+        .await
+        .expect("timed out reading the echoed payload")
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(10), writer)
+        .await
+        .expect("timed out writing the payload")
+        .unwrap()
+        .unwrap();
+    assert_eq!(echoed, expected);
+}
+
+#[tokio::test]
+async fn owned_bytes_write_handles_a_large_payload() {
+    let server = Identity::generate().unwrap();
+    let (_endpoint, h3_addr) = start_h3_proxy(&server).await;
+    let payload = (0..2 * 1024 * 1024)
+        .map(|offset| (offset % 239) as u8)
+        .collect::<Vec<_>>();
+    let sink = start_sink(payload.len()).await;
+    let proxy = proxy_to(h3_addr).await;
+    let mut stream = TunnelClient::l4(proxy)
+        .dial(&sink.to_string())
+        .await
+        .unwrap();
+
+    stream.write_bytes(Bytes::from(payload)).await.unwrap();
+    let mut reply = [0u8; 2];
+    stream.read_exact(&mut reply).await.unwrap();
+    assert_eq!(&reply, b"ok");
 }

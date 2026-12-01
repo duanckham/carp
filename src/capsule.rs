@@ -1,9 +1,10 @@
 use crate::varint;
+use bytes::{Bytes, BytesMut};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Capsule {
     pub kind: u64,
-    pub value: Vec<u8>,
+    pub value: Bytes,
 }
 
 pub const ADDRESS_ASSIGN: u64 = 0x01;
@@ -11,10 +12,17 @@ pub const ADDRESS_REQUEST: u64 = 0x02;
 pub const ROUTE_ADVERTISEMENT: u64 = 0x03;
 
 pub fn encode(kind: u64, value: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(16 + value.len());
+    encode_parts(kind, &[value])
+}
+
+pub fn encode_parts(kind: u64, parts: &[&[u8]]) -> Vec<u8> {
+    let value_len = parts.iter().map(|part| part.len()).sum::<usize>();
+    let mut out = Vec::with_capacity(16 + value_len);
     varint::put(&mut out, kind);
-    varint::put(&mut out, value.len() as u64);
-    out.extend_from_slice(value);
+    varint::put(&mut out, value_len as u64);
+    for part in parts {
+        out.extend_from_slice(part);
+    }
     out
 }
 
@@ -30,10 +38,44 @@ pub fn decode(buf: &[u8]) -> Option<(Capsule, usize)> {
     Some((
         Capsule {
             kind,
-            value: buf[header..end].to_vec(),
+            value: Bytes::copy_from_slice(&buf[header..end]),
         },
         end,
     ))
+}
+
+pub fn decode_bytes(buf: Bytes) -> Option<(Capsule, usize)> {
+    let (kind, kind_len) = varint::get(&buf).ok()?;
+    let (len, len_len) = varint::get(&buf[kind_len..]).ok()?;
+    let header = kind_len + len_len;
+    let len = usize::try_from(len).ok()?;
+    let end = header.checked_add(len)?;
+    if buf.len() < end {
+        return None;
+    }
+    Some((
+        Capsule {
+            kind,
+            value: buf.slice(header..end),
+        },
+        end,
+    ))
+}
+
+pub fn decode_owned(buf: &mut BytesMut) -> Option<Capsule> {
+    let (kind, kind_len) = varint::get(buf).ok()?;
+    let (len, len_len) = varint::get(&buf[kind_len..]).ok()?;
+    let header = kind_len + len_len;
+    let len = usize::try_from(len).ok()?;
+    let end = header.checked_add(len)?;
+    if buf.len() < end {
+        return None;
+    }
+    let bytes = buf.split_to(end).freeze();
+    Some(Capsule {
+        kind,
+        value: bytes.slice(header..),
+    })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -99,7 +141,27 @@ mod tests {
         let (capsule, used) = decode(&raw).unwrap();
         assert_eq!(used, raw.len());
         assert_eq!(capsule.kind, ADDRESS_ASSIGN);
-        assert_eq!(capsule.value, vec![0, 4, 10, 0, 0, 1, 32]);
+        assert_eq!(&capsule.value[..], &[0, 4, 10, 0, 0, 1, 32]);
+    }
+
+    #[test]
+    fn encode_parts_matches_encode() {
+        let context = [0u8];
+        let packet = b"packet";
+        let combined = encode_parts(0, &[&context, packet]);
+        let expected = encode(0, b"\0packet");
+        assert_eq!(combined, expected);
+    }
+
+    #[test]
+    fn bytes_decode_slices_the_capsule_value() {
+        let raw = Bytes::from(encode(0, b"packet"));
+        let header = raw.len() - b"packet".len();
+        let expected = raw[header..].as_ptr();
+        let (capsule, used) = decode_bytes(raw).unwrap();
+        assert_eq!(used, capsule.value.len() + header);
+        assert_eq!(&capsule.value[..], b"packet");
+        assert_eq!(capsule.value.as_ptr(), expected);
     }
 
     #[test]

@@ -1,5 +1,4 @@
-use crate::dns::{InTunnelDns, LocalDns};
-use crate::masque::relay_stream;
+use crate::dns::Resolver;
 use crate::tcp::TunnelClient;
 use crate::{log_info, log_warn, Result};
 use std::net::SocketAddr;
@@ -13,10 +12,7 @@ pub struct HttpProxyOptions {
     pub bind: SocketAddr,
     pub username: String,
     pub password: String,
-    pub resolve_locally: bool,
-    pub dns: Option<Arc<InTunnelDns>>,
-    pub local_dns: Option<Arc<LocalDns>>,
-    pub system_dns: bool,
+    pub dns: Option<Arc<Resolver>>,
 }
 
 struct Request {
@@ -113,7 +109,7 @@ async fn handle(
         if !request.body.is_empty() {
             remote.write_all(&request.body).await?;
         }
-        return relay_stream(&mut client, &mut remote).await;
+        return remote.relay(&mut client).await;
     }
 
     forward(proxy.as_ref(), &mut client, request, options).await
@@ -414,32 +410,15 @@ async fn resolve_authority(target: &str, options: &HttpProxyOptions) -> Result<S
     let port = port
         .parse::<u16>()
         .map_err(|_| format!("invalid port in authority: {target}"))?;
-    if !options.resolve_locally {
-        if let Some(dns) = &options.dns {
-            let mut addresses = dns.resolve(host).await?;
-            addresses.sort_by_key(|ip| ip.is_ipv6());
-            let ip = addresses
-                .first()
-                .ok_or_else(|| format!("no in-tunnel address found for {host}"))?;
-            return Ok(SocketAddr::new(*ip, port).to_string());
-        }
-        return Ok(target.to_string());
-    }
-    if !options.system_dns {
-        if let Some(dns) = &options.local_dns {
-            let mut addresses = dns.resolve(host).await?;
-            addresses.sort_by_key(|ip| ip.is_ipv6());
-            let ip = addresses
-                .first()
-                .ok_or_else(|| format!("no address found for {host}"))?;
-            return Ok(SocketAddr::new(*ip, port).to_string());
-        }
-    }
-    let mut addresses = tokio::net::lookup_host((host, port)).await?;
-    addresses
-        .next()
-        .map(|addr| addr.to_string())
-        .ok_or_else(|| format!("no address found for {host}").into())
+    let Some(dns) = &options.dns else {
+        return Err(format!("DNS is unavailable for {host}").into());
+    };
+    let mut addresses = dns.resolve(host).await?;
+    addresses.sort_by_key(|ip| ip.is_ipv6());
+    let ip = addresses
+        .first()
+        .ok_or_else(|| format!("no in-tunnel address found for {host}"))?;
+    Ok(SocketAddr::new(*ip, port).to_string())
 }
 
 #[cfg(test)]

@@ -37,6 +37,18 @@ impl Config {
 
     pub fn save(&self, path: &Path) -> Result<()> {
         let raw = serde_json::to_string_pretty(self)?;
+        if let Some(parent) = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+        {
+            let existed = parent.exists();
+            std::fs::create_dir_all(parent)?;
+            #[cfg(unix)]
+            if !existed {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))?;
+            }
+        }
         #[cfg(unix)]
         {
             use std::io::Write;
@@ -80,6 +92,48 @@ impl Config {
         let mut endpoint = parse_host_port(raw, port)?;
         endpoint.set_port(port);
         Ok(endpoint)
+    }
+
+    pub fn endpoint_candidates(&self, ipv6: bool, port: u16, http2: bool) -> Vec<SocketAddr> {
+        let mut candidates = Vec::new();
+        let mut push = |raw: &str, port| {
+            if let Ok(mut address) = parse_host_port(raw, port) {
+                address.set_port(port);
+                if !candidates.contains(&address) {
+                    candidates.push(address);
+                }
+            }
+        };
+        let (preferred, alternate) = if http2 {
+            let preferred = if ipv6 {
+                self.endpoint_h2_v6.as_str()
+            } else if self.endpoint_h2_v4.is_empty() {
+                DEFAULT_ENDPOINT_H2_V4
+            } else {
+                self.endpoint_h2_v4.as_str()
+            };
+            let alternate = if ipv6 {
+                if self.endpoint_h2_v4.is_empty() {
+                    DEFAULT_ENDPOINT_H2_V4
+                } else {
+                    self.endpoint_h2_v4.as_str()
+                }
+            } else {
+                self.endpoint_h2_v6.as_str()
+            };
+            (preferred, alternate)
+        } else if ipv6 {
+            (self.endpoint_v6.as_str(), self.endpoint_v4.as_str())
+        } else {
+            (self.endpoint_v4.as_str(), self.endpoint_v6.as_str())
+        };
+        push(preferred, port);
+        push(alternate, port);
+        if port == 443 {
+            push(preferred, 500);
+            push(alternate, 500);
+        }
+        candidates
     }
 }
 
@@ -129,18 +183,38 @@ mod tests {
         assert_eq!(config.endpoint(false, 8443).unwrap().port(), 8443);
     }
 
+    #[test]
+    fn endpoint_candidates_race_families_and_fallback_port() {
+        let config = Config {
+            endpoint_v4: "162.159.198.1".to_string(),
+            endpoint_v6: "2606:4700:103::1".to_string(),
+            ..Config::default()
+        };
+        let candidates = config.endpoint_candidates(false, 443, false);
+        assert_eq!(candidates[0], "162.159.198.1:443".parse().unwrap());
+        assert_eq!(candidates[1], "[2606:4700:103::1]:443".parse().unwrap());
+        assert_eq!(candidates[2], "162.159.198.1:500".parse().unwrap());
+        assert_eq!(candidates[3], "[2606:4700:103::1]:500".parse().unwrap());
+        assert_eq!(candidates.len(), 4);
+        assert_eq!(config.endpoint_candidates(false, 8443, false).len(), 2);
+    }
+
     #[cfg(unix)]
     #[test]
     fn saves_private_material_with_user_only_permissions() {
         use std::os::unix::fs::PermissionsExt;
 
-        let path = std::env::temp_dir().join(format!(
-            "carp-config-permissions-{}.json",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("carp-config-permissions-{}", std::process::id()));
+        let path = dir.join("nested/config.json");
         Config::default().save(&path).unwrap();
         let mode = std::fs::metadata(&path).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o600);
-        let _ = std::fs::remove_file(path);
+        let dir_mode = std::fs::metadata(dir.join("nested"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(dir_mode & 0o777, 0o700);
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

@@ -1,0 +1,139 @@
+name: Release build
+
+on:
+  push:
+    branches:
+      - 'release/*.*.*'
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+  MACOSX_DEPLOYMENT_TARGET: '11.0'
+
+jobs:
+  macos-universal:
+    name: macOS universal binary
+    runs-on: macos-latest
+    timeout-minutes: 45
+    steps:
+      - name: Validate branch name
+        shell: bash
+        run: |
+          if [[ ! "${GITHUB_REF_NAME}" =~ ^release/[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::Builds are only published from release/x.y.z branches (got ${GITHUB_REF_NAME})"
+            exit 1
+          fi
+
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Add macOS targets
+        run: rustup target add aarch64-apple-darwin x86_64-apple-darwin
+
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build universal binary
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --locked --release --target aarch64-apple-darwin
+          cargo build --locked --release --target x86_64-apple-darwin
+
+          mkdir -p dist
+          lipo -create \
+            target/aarch64-apple-darwin/release/carp \
+            target/x86_64-apple-darwin/release/carp \
+            -output dist/carp
+          codesign --force --sign - dist/carp
+          lipo -info dist/carp
+          file dist/carp
+
+          version="${GITHUB_REF_NAME#release/}"
+          short_sha="$(printf '%s' "$GITHUB_SHA" | cut -c1-12)"
+          archive="carp-${version}-${short_sha}-macos-universal.tar.gz"
+
+          COPYFILE_DISABLE=1 tar -czf "dist/${archive}" -C dist carp
+          (
+            cd dist
+            shasum -a 256 carp "${archive}" > "${archive}.sha256"
+          )
+
+          {
+            echo "CARP_VERSION=${version}"
+            echo "CARP_SHORT_SHA=${short_sha}"
+            echo "CARP_TAG=carp-release-${version}-${short_sha}"
+            echo "CARP_BINARY=dist/carp"
+            echo "CARP_ARCHIVE=dist/${archive}"
+            echo "CARP_CHECKSUM=dist/${archive}.sha256"
+          } >> "$GITHUB_ENV"
+
+      - name: Write release notes
+        shell: bash
+        run: |
+          cat > release-notes.md <<EOF
+          macOS universal build from \`${GITHUB_REF_NAME}\` at [\`${CARP_SHORT_SHA}\`](${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/commit/${GITHUB_SHA}).
+
+          **Install**
+
+          \`\`\`sh
+          tar -xzf $(basename "${CARP_ARCHIVE}")
+          ./carp --version
+          \`\`\`
+
+          The raw \`carp\` binary is attached as well. After downloading it, run
+          \`chmod +x carp\`.
+
+          The binary is ad-hoc signed but not notarized. If macOS quarantines it, run:
+
+          \`\`\`sh
+          xattr -d com.apple.quarantine ./carp
+          \`\`\`
+          EOF
+
+      - name: Publish release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          title="carp ${CARP_VERSION} build ${CARP_SHORT_SHA}"
+          if gh release view "$CARP_TAG" >/dev/null 2>&1; then
+            gh release edit "$CARP_TAG" \
+              --title "$title" \
+              --notes-file release-notes.md \
+              --prerelease \
+              --latest=false
+            gh release upload "$CARP_TAG" "$CARP_BINARY" "$CARP_ARCHIVE" "$CARP_CHECKSUM" --clobber
+          else
+            gh release create "$CARP_TAG" \
+              --target "$GITHUB_SHA" \
+              --title "$title" \
+              --notes-file release-notes.md \
+              --prerelease \
+              --latest=false \
+              "$CARP_BINARY" "$CARP_ARCHIVE" "$CARP_CHECKSUM"
+          fi
+
+      - name: Keep the latest 50 builds
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh api --paginate "repos/${GITHUB_REPOSITORY}/releases?per_page=100" \
+            --jq '.[] | select(.tag_name | startswith("carp-release-")) | [.created_at, .tag_name] | @tsv' \
+            | sort -r \
+            | cut -f2- \
+            | tail -n +51 \
+            | while IFS= read -r old_tag; do
+                if [ -n "$old_tag" ]; then
+                  echo "Deleting old build release ${old_tag}"
+                  gh release delete "$old_tag" --cleanup-tag --yes || true
+                fi
+              done

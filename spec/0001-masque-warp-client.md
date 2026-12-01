@@ -55,7 +55,7 @@ endpoint with an Android-compatible request shape.
 | `tun` | Linux TUN and Windows Wintun devices plus packet transport |
 | `tcp` | Userspace TCP over CONNECT-IP for active dials and remote listeners |
 | `udp` | IPv4/IPv6 UDP packet construction and flow demultiplexing |
-| `dns` | DNS over CONNECT-IP UDP, L4 TCP streams, or local resolution |
+| `dns` | Plain DNS-over-TCP and DoH, always over MASQUE TCP streams |
 | `socks5` | SOCKS5 CONNECT and UDP ASSOCIATE server |
 | `http_proxy` | HTTP CONNECT and forward proxy |
 | `portfw` | Local and remote TCP port forwarding |
@@ -112,14 +112,17 @@ forwarding registers listeners on the assigned tunnel addresses, validates
 incoming SYNs, and connects accepted streams to local TCP services.
 
 The implementation maintains sequence and acknowledgement numbers, negotiated
-peer MSS, receive windows, retransmission timers, bounded out-of-order queues,
-and FIN/RST handling. Duplicate and overlapping segments are acknowledged at
-the current receive sequence. Acknowledgement-only segments update the send
-window even when they do not advance `snd_una`, and a zero-window connection is
-probed so a lost window update cannot deadlock the stream. Gracefully closed
-connections are removed without injecting an RST. Connections are scoped to one
-tunnel generation; a lost tunnel closes pending and established streams, and
-the maintenance loop dials a fresh connection. Payload and FIN arriving in the
+peer MSS, a 4 MiB window-scaled receive window, SACK, RTT/RTO estimation,
+congestion control, fast retransmit, bounded out-of-order queues, and FIN/RST
+handling. Duplicate and overlapping segments are acknowledged at the current
+receive sequence and out-of-order ranges are reported with SACK. Three duplicate
+acknowledgements trigger fast retransmit, skipping ranges the peer has already
+reported. Acknowledgement-only segments update the send window even when they
+do not advance `snd_una`, and a zero-window connection is probed so a lost
+window update cannot deadlock the stream. Gracefully closed connections are
+removed without injecting an RST. Connections are scoped to one tunnel
+generation; a lost tunnel closes pending and established streams, and the
+maintenance loop dials a fresh connection. Payload and FIN arriving in the
 handshake-completing segment are buffered until the local side is attached.
 
 ### HTTP/2 CONNECT-IP
@@ -129,10 +132,10 @@ TCP/TLS with ALPN `h2`. It is available for `nativetun`, full proxy modes, and
 port forwarding. The client sends a CONNECT request stream with
 `cf-connect-proto: cf-connect-ip` and `pq-enabled: false`. SETTINGS, PING, flow
 control, and CONTINUATION frames are handled by a minimal HTTP/2 stack. IP
-packets use `DATAGRAM` capsules (`0x00`), with context ID 0 followed by the IP
-packet, instead of HTTP/3 datagrams. HPACK state is retained across
-informational and final response header blocks, and Huffman literals are
-decoded.
+packets use `DATAGRAM` capsules (`0x00`) whose value starts directly with the
+IP packet, matching Cloudflare's HTTP/2 CONNECT-IP framing, instead of HTTP/3
+datagrams. HPACK state is retained across informational and final response
+header blocks, and Huffman literals are decoded.
 
 Re-enrollment preserves manually configured `endpoint_h2_v4` and
 `endpoint_h2_v6` values while refreshing enrolled keys, endpoints, and tunnel
@@ -185,14 +188,16 @@ count, and byte limits.
 
 ### DNS
 
-When a full-stack proxy mode does not resolve locally, names are resolved
-inside the tunnel. Queries to port 53 use CONNECT-IP UDP; other resolver ports
-use a TCP stream, and port 853 selects DNS-over-TLS. Port forwarding resolves
-`-L` target names the same way. With `-l`, configured resolvers are queried
-over UDP on the host, or the OS resolver is used with `--system-dns`. Queries
-request A and AAAA records and parse compressed answer names. UDP and TCP
-responses must match the query ID and carry a successful response code before
-their answers are accepted.
+Names are always resolved inside the tunnel over TCP. Queries to port 53 use
+DNS-over-TCP, and port 853 selects DNS-over-TLS over the same tunnel TCP
+stream. Port forwarding resolves `-L` target names the same way. There is no
+host-side resolver or UDP/53 DNS path. Queries request A and AAAA records and
+parse compressed answer names. Responses must match the query ID and carry a
+successful response code before their answers are accepted.
+
+The repeatable `--doh <URL>` option selects DNS over HTTPS, carried over tunnel
+TCP. The default `socks` endpoints are `https://1.1.1.1/dns-query` and
+`https://1.0.0.1/dns-query`. See `spec/0002-dns-over-https.md`.
 
 ## Configuration
 
@@ -221,7 +226,8 @@ The configuration file is JSON and mirrors the reference layout:
 - The configuration file, which contains the private key and access token, is
   written with mode `0600` on Unix.
 - `--insecure` disables pinning and prints a warning.
-- DNS stays inside the tunnel unless local resolution is explicitly requested.
+- DNS always stays inside the tunnel and uses TCP; there is no local resolution
+  path.
 
 ## Failure Handling
 
@@ -249,7 +255,7 @@ framing, so the client is exercised without external network access:
 - chunked HTTP request bodies for the forward proxy;
 - CONNECT-IP UDP round trips and SOCKS5 UDP ASSOCIATE;
 - DNS-over-TLS through an L4 CONNECT stream;
-- DNS/53 through CONNECT-IP UDP;
+- DNS-over-TCP through a tunnel TCP stream;
 - userspace TCP handshakes, bidirectional payloads, retransmission, and FIN;
 - remote forwarding listener binding and SYN validation;
 - tunnel maintenance with a mock IP device.

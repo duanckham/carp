@@ -43,17 +43,16 @@ fn server_endpoint(identity: &Identity) -> Endpoint {
     Endpoint::server(config, "127.0.0.1:0".parse().unwrap()).unwrap()
 }
 
-async fn read_frame(recv: &mut RecvStream) -> (u64, Vec<u8>) {
-    let mut buf = Vec::new();
+async fn read_frame(recv: &mut RecvStream, buf: &mut Vec<u8>) -> (u64, Vec<u8>) {
     loop {
-        if let Ok((kind, kind_len)) = varint::get(&buf) {
+        if let Ok((kind, kind_len)) = varint::get(buf) {
             if let Ok((len, len_len)) = varint::get(&buf[kind_len..]) {
                 let len = len as usize;
-                if buf.len() >= kind_len + len_len + len {
-                    return (
-                        kind,
-                        buf[kind_len + len_len..kind_len + len_len + len].to_vec(),
-                    );
+                let frame_len = kind_len + len_len + len;
+                if buf.len() >= frame_len {
+                    let payload = buf[kind_len + len_len..frame_len].to_vec();
+                    buf.drain(..frame_len);
+                    return (kind, payload);
                 }
             }
         }
@@ -82,7 +81,8 @@ async fn run_server(endpoint: Endpoint) -> SocketAddr {
             }
         });
         let (mut send, mut recv) = conn.accept_bi().await.unwrap();
-        let (kind, block) = read_frame(&mut recv).await;
+        let mut frame_buffer = Vec::new();
+        let (kind, block) = read_frame(&mut recv, &mut frame_buffer).await;
         assert_eq!(kind, h3::HEADERS_FRAME);
         let fields = qpack::decode_fields(&block).unwrap();
         assert!(fields
@@ -91,7 +91,7 @@ async fn run_server(endpoint: Endpoint) -> SocketAddr {
                 && field.value.as_deref() == Some("cf-connect-ip")));
         write_frame(&mut send, h3::HEADERS_FRAME, &qpack::encode_status(200)).await;
         loop {
-            let (kind, payload) = read_frame(&mut recv).await;
+            let (kind, payload) = read_frame(&mut recv, &mut frame_buffer).await;
             if kind == h3::DATA_FRAME {
                 write_frame(&mut send, h3::DATA_FRAME, &payload).await;
             }

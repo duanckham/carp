@@ -27,7 +27,11 @@ pub async fn connect_tls(
     };
     let stream: BoxIo = match proxy_for(proxy_host, port) {
         Some(proxy) => connect_through_proxy(&proxy, proxy_host, port).await?,
-        None => Box::new(TcpStream::connect((connect_host, port)).await?),
+        None => {
+            let tcp = TcpStream::connect((connect_host, port)).await?;
+            tcp.set_nodelay(true)?;
+            Box::new(tcp)
+        }
     };
     let name = ServerName::try_from(server_name.to_string())?;
     Ok(TlsConnector::from(tls).connect(name, stream).await?)
@@ -236,11 +240,14 @@ fn ip_in_network(address: IpAddr, network: &str, prefix: u8) -> bool {
 async fn connect_through_proxy(proxy: &Proxy, host: &str, port: u16) -> Result<BoxIo> {
     let mut stream: BoxIo = if proxy.scheme == "https" {
         let tcp = TcpStream::connect((proxy.host.as_str(), proxy.port)).await?;
+        tcp.set_nodelay(true)?;
         let tls = proxy_tls_config()?;
         let name = ServerName::try_from(proxy.host.clone())?;
         Box::new(TlsConnector::from(tls).connect(name, tcp).await?)
     } else {
-        Box::new(TcpStream::connect((proxy.host.as_str(), proxy.port)).await?)
+        let tcp = TcpStream::connect((proxy.host.as_str(), proxy.port)).await?;
+        tcp.set_nodelay(true)?;
+        Box::new(tcp)
     };
 
     let authority = authority(host, port);

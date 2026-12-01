@@ -1,7 +1,7 @@
-use crate::cloudflare::{self, CONNECT_SNI};
+use crate::cloudflare::{self, CONNECT_SNI, L4_CONNECT_SNI};
 use crate::config::Config;
 use crate::keys::{self, Identity};
-use crate::masque::{HookScope, IpConnection, Proxy, ProxyHooks};
+use crate::masque::{HookScope, Proxy, ProxyHooks, TransportHealth};
 use crate::tcp::{Network, TunnelClient};
 use crate::tun::{self, TunOptions};
 use crate::tunnel::{self, TunnelOptions};
@@ -11,9 +11,14 @@ use crate::{log_info, log_warn, Result};
 use std::collections::HashMap;
 use std::io::Write;
 use std::net::SocketAddr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
+
+#[cfg(unix)]
+use std::process::{Command, Stdio};
+
+const DEFAULT_SOCKS_SNI: &str = "mp.weixin.qq.com";
 
 struct Spec {
     long: &'static str,
@@ -169,20 +174,33 @@ fn parse(args: &[String], specs: &[Spec]) -> Result<Matches> {
 
 pub async fn run() -> Result<()> {
     let raw: Vec<String> = std::env::args().skip(1).collect();
-    let (config_path, rest) = extract_config(&raw)?;
-    let Some(command) = rest.first().cloned() else {
-        print_help();
-        return Ok(());
-    };
-    let args = &rest[1..];
+    let (globals, rest) = extract_globals(&raw)?;
+    crate::logging::set_verbose(globals.verbose);
+    if let Some(path) = std::env::var_os("CARP_DAEMON_LOG_FILE") {
+        crate::logging::init_rolling_file(Path::new(&path))?;
+    }
+    let (command, args) = command_and_args(&rest);
     if args.iter().any(|arg| arg == "-h" || arg == "--help") {
-        print_command_help(&command);
+        print_command_help(command);
         return Ok(());
     }
-    match command.as_str() {
-        "register" => cmd_register(args, &config_path).await,
-        "enroll" => cmd_enroll(args, &config_path).await,
-        "account" => cmd_account(args, &config_path).await,
+    if globals.daemon {
+        if !matches!(
+            command,
+            "socks" | "l4-socks" | "http-proxy" | "l4-http-proxy" | "portfw" | "nativetun"
+        ) {
+            return Err(format!("--daemon is not supported for the {command} command").into());
+        }
+        return daemonize(&globals, &rest);
+    }
+    if globals.log_file.is_some() {
+        return Err("--log-file requires --daemon".into());
+    }
+    let config_path = globals.config_path.as_str();
+    match command {
+        "register" => cmd_register(args, config_path).await,
+        "enroll" => cmd_enroll(args, config_path).await,
+        "account" => cmd_account(args, config_path).await,
         "version" | "--version" | "-v" => {
             println!("carp version: {}", env!("CARGO_PKG_VERSION"));
             println!("Commit: {}", option_env!("CARP_COMMIT").unwrap_or("none"));
@@ -192,12 +210,12 @@ pub async fn run() -> Result<()> {
             );
             Ok(())
         }
-        "nativetun" => cmd_nativetun(args, &config_path).await,
-        "socks" => cmd_proxy(args, &config_path, ProxyMode::Socks, true).await,
-        "l4-socks" => cmd_proxy(args, &config_path, ProxyMode::Socks, false).await,
-        "http-proxy" => cmd_proxy(args, &config_path, ProxyMode::Http, true).await,
-        "l4-http-proxy" => cmd_proxy(args, &config_path, ProxyMode::Http, false).await,
-        "portfw" => cmd_portfw(args, &config_path).await,
+        "nativetun" => cmd_nativetun(args, config_path).await,
+        "socks" => cmd_proxy(args, config_path, ProxyMode::Socks, true).await,
+        "l4-socks" => cmd_proxy(args, config_path, ProxyMode::Socks, false).await,
+        "http-proxy" => cmd_proxy(args, config_path, ProxyMode::Http, true).await,
+        "l4-http-proxy" => cmd_proxy(args, config_path, ProxyMode::Http, false).await,
+        "portfw" => cmd_portfw(args, config_path).await,
         "completion" => cmd_completion(args),
         "help" | "--help" | "-h" => {
             match args.first() {
@@ -210,25 +228,221 @@ pub async fn run() -> Result<()> {
     }
 }
 
-fn extract_config(args: &[String]) -> Result<(String, Vec<String>)> {
-    let mut path = "config.json".to_string();
+fn command_and_args(rest: &[String]) -> (&str, &[String]) {
+    match rest.first() {
+        None => ("socks", rest),
+        Some(command)
+            if command.starts_with('-')
+                && !matches!(command.as_str(), "--help" | "-h" | "--version" | "-v") =>
+        {
+            ("socks", rest)
+        }
+        Some(command) => (command.as_str(), &rest[1..]),
+    }
+}
+
+fn home_dir() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from)
+}
+
+fn default_carp_dir() -> PathBuf {
+    home_dir()
+        .map(|home| home.join(".carp"))
+        .unwrap_or_else(|| PathBuf::from(".carp"))
+}
+
+fn default_config_path() -> String {
+    default_carp_dir()
+        .join("config.json")
+        .to_string_lossy()
+        .into_owned()
+}
+
+fn ensure_private_dir(path: &Path) -> Result<()> {
+    let existed = path.exists();
+    std::fs::create_dir_all(path)?;
+    #[cfg(unix)]
+    if !existed {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
+}
+
+struct Globals {
+    config_path: String,
+    config_explicit: bool,
+    verbose: bool,
+    daemon: bool,
+    log_file: Option<String>,
+}
+
+fn extract_globals(args: &[String]) -> Result<(Globals, Vec<String>)> {
+    let mut globals = Globals {
+        config_path: default_config_path(),
+        config_explicit: false,
+        verbose: false,
+        daemon: false,
+        log_file: None,
+    };
     let mut rest = Vec::new();
     let mut index = 0;
     while index < args.len() {
         let arg = &args[index];
         if arg == "-c" || arg == "--config" {
             index += 1;
-            path = args.get(index).cloned().ok_or("--config requires a path")?;
+            globals.config_path = args.get(index).cloned().ok_or("--config requires a path")?;
+            globals.config_explicit = true;
         } else if let Some(value) = arg.strip_prefix("--config=") {
-            path = value.to_string();
+            globals.config_path = value.to_string();
+            globals.config_explicit = true;
         } else if let Some(value) = arg.strip_prefix("-c").filter(|value| !value.is_empty()) {
-            path = value.to_string();
+            globals.config_path = value.to_string();
+            globals.config_explicit = true;
+        } else if arg == "--verbose" {
+            globals.verbose = true;
+        } else if let Some(value) = arg.strip_prefix("--verbose=") {
+            globals.verbose = match value {
+                "true" => true,
+                "false" => false,
+                _ => return Err(format!("invalid boolean value for --verbose: {value}").into()),
+            };
+        } else if arg == "--daemon" {
+            globals.daemon = true;
+        } else if let Some(value) = arg.strip_prefix("--daemon=") {
+            globals.daemon = match value {
+                "true" => true,
+                "false" => false,
+                _ => return Err(format!("invalid boolean value for --daemon: {value}").into()),
+            };
+        } else if arg == "--log-file" {
+            index += 1;
+            globals.log_file = Some(
+                args.get(index)
+                    .cloned()
+                    .ok_or("--log-file requires a path")?,
+            );
+        } else if let Some(value) = arg.strip_prefix("--log-file=") {
+            globals.log_file = Some(value.to_string());
         } else {
             rest.push(arg.clone());
         }
         index += 1;
     }
-    Ok((path, rest))
+    Ok((globals, rest))
+}
+
+fn daemon_command_args(globals: &Globals, rest: &[String]) -> Vec<String> {
+    let mut args = Vec::new();
+    if globals.config_explicit {
+        args.push("--config".to_string());
+        args.push(globals.config_path.clone());
+    }
+    if globals.verbose {
+        args.push("--verbose".to_string());
+    }
+    args.extend(rest.iter().cloned());
+    args
+}
+
+#[cfg(unix)]
+fn daemonize(globals: &Globals, rest: &[String]) -> Result<()> {
+    use std::os::unix::process::CommandExt;
+
+    let state_dir = default_carp_dir();
+    ensure_private_dir(&state_dir)?;
+    let pid_path = state_dir.join("carp.pid");
+    let log_path = globals
+        .log_file
+        .as_ref()
+        .map(PathBuf::from)
+        .unwrap_or_else(|| state_dir.join("carp.log"));
+    if let Some(parent) = log_path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        ensure_private_dir(parent)?;
+    }
+    if let Some(pid) = read_pid_file(&pid_path)? {
+        if process_alive(pid) {
+            return Err(format!(
+                "carp daemon already running (pid {pid}, pid file {})",
+                pid_path.display()
+            )
+            .into());
+        }
+        let _ = std::fs::remove_file(&pid_path);
+    }
+
+    let mut command = Command::new(std::env::current_exe()?);
+    command
+        .args(daemon_command_args(globals, rest))
+        .env("CARP_DAEMON_CHILD", "1")
+        .env("CARP_DAEMON_PID_FILE", &pid_path)
+        .env("CARP_DAEMON_LOG_FILE", &log_path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    unsafe {
+        command.pre_exec(|| {
+            if libc::setsid() == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let mut child = command
+        .spawn()
+        .map_err(|err| format!("failed to start carp daemon: {err}"))?;
+    let pid = child.id();
+    if let Err(err) = std::fs::write(&pid_path, format!("{pid}\n")) {
+        let _ = child.kill();
+        return Err(format!("failed to write pid file {}: {err}", pid_path.display()).into());
+    }
+    std::thread::sleep(Duration::from_millis(200));
+    if let Some(status) = child.try_wait()? {
+        let _ = std::fs::remove_file(&pid_path);
+        return Err(format!(
+            "carp daemon exited immediately with {status}; see {}",
+            log_path.display()
+        )
+        .into());
+    }
+    log_info!(
+        "carp daemon started pid={pid} pid_file={} log={}",
+        pid_path.display(),
+        log_path.display()
+    );
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn daemonize(_globals: &Globals, _rest: &[String]) -> Result<()> {
+    Err("--daemon is only supported on Unix; use a system service manager".into())
+}
+
+#[cfg(unix)]
+fn read_pid_file(path: &Path) -> Result<Option<u32>> {
+    let contents = match std::fs::read_to_string(path) {
+        Ok(contents) => contents,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(format!("failed to read pid file {}: {err}", path.display()).into()),
+    };
+    Ok(contents.trim().parse::<u32>().ok())
+}
+
+#[cfg(unix)]
+fn process_alive(pid: u32) -> bool {
+    let Ok(pid) = i32::try_from(pid) else {
+        return false;
+    };
+    if pid <= 0 {
+        return false;
+    }
+    let result = unsafe { libc::kill(pid, 0) };
+    result == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
 }
 
 fn load_config(path: &str) -> Result<Config> {
@@ -478,13 +692,13 @@ fn proxy_specs(full_stack: bool) -> Vec<Spec> {
         opt("connect-port", Some("P")),
         opt("dns", Some("d")),
         opt("dns-timeout", Some("t")),
+        opt("doh", None),
+        flag("no-doh", None),
         flag("ipv6", Some("6")),
         opt("sni-address", Some("s")),
         opt("keepalive-period", Some("k")),
         opt("initial-packet-size", Some("i")),
         flag("insecure", None),
-        flag("local-dns", Some("l")),
-        flag("system-dns", None),
         opt("on-connect", None),
         opt("on-disconnect", None),
     ];
@@ -497,6 +711,9 @@ fn proxy_specs(full_stack: bool) -> Vec<Spec> {
             opt("udp-timeout", None),
             flag("always-reconnect", None),
             flag("http2", None),
+            flag("hybrid", None),
+            opt("l4-sni-address", None),
+            opt("hybrid-timeout", None),
         ]);
     }
     specs
@@ -505,6 +722,47 @@ fn proxy_specs(full_stack: bool) -> Vec<Spec> {
 enum ProxyMode {
     Socks,
     Http,
+}
+
+struct ProxyDefaults {
+    bind: &'static str,
+    port: &'static str,
+    http2: bool,
+    doh: bool,
+    sni: &'static str,
+}
+
+fn proxy_defaults(mode: &ProxyMode, full_stack: bool) -> ProxyDefaults {
+    match (mode, full_stack) {
+        (ProxyMode::Socks, true) => ProxyDefaults {
+            bind: "127.0.0.1",
+            port: "1234",
+            http2: true,
+            doh: true,
+            sni: DEFAULT_SOCKS_SNI,
+        },
+        (ProxyMode::Socks, false) => ProxyDefaults {
+            bind: "127.0.0.1",
+            port: "1080",
+            http2: false,
+            doh: false,
+            sni: L4_CONNECT_SNI,
+        },
+        (ProxyMode::Http, true) => ProxyDefaults {
+            bind: "127.0.0.1",
+            port: "8000",
+            http2: false,
+            doh: false,
+            sni: CONNECT_SNI,
+        },
+        (ProxyMode::Http, false) => ProxyDefaults {
+            bind: "127.0.0.1",
+            port: "8000",
+            http2: false,
+            doh: false,
+            sni: L4_CONNECT_SNI,
+        },
+    }
 }
 
 fn mode_name(mode: &ProxyMode, full_stack: bool) -> &'static str {
@@ -523,21 +781,28 @@ async fn cmd_proxy(
     full_stack: bool,
 ) -> Result<()> {
     let matches = parse(args, &proxy_specs(full_stack))?;
+    let defaults = proxy_defaults(&mode, full_stack);
     let config = load_config(config_path)?;
     let identity = identity(&config)?;
     let insecure = matches.has("insecure");
     let pin = pinned(&config, insecure)?;
     let connect_port = number::<u16>(&matches, "connect-port", 443)?;
     let ipv6 = matches.has("ipv6");
-    let http2 = matches.has("http2");
+    let http2 = matches.get_bool("http2").unwrap_or(defaults.http2);
     if http2 && !full_stack {
         return Err("--http2 applies to the full socks and http-proxy modes".into());
     }
-    let endpoint = if http2 {
-        config.h2_endpoint(ipv6, connect_port)?
+    let (endpoint_candidates, fallback_endpoints) = if full_stack {
+        (
+            config.endpoint_candidates(ipv6, connect_port, http2),
+            config.endpoint_candidates(ipv6, connect_port, !http2),
+        )
     } else {
-        config.endpoint(ipv6, connect_port)?
+        (vec![config.endpoint(ipv6, connect_port)?], Vec::new())
     };
+    let endpoint = *endpoint_candidates
+        .first()
+        .ok_or("no MASQUE endpoint configured")?;
     let keepalive = duration(&matches, "keepalive-period", Duration::from_secs(30))?;
     let initial = number::<u16>(&matches, "initial-packet-size", 0)?;
     let reconnect_delay = duration(&matches, "reconnect-delay", Duration::from_secs(1))?;
@@ -558,13 +823,15 @@ async fn cmd_proxy(
             HookScope::Stream
         },
     };
-    let resolve_locally = matches.get_bool("local-dns").unwrap_or(!full_stack);
-    let system_dns = resolve_locally && matches.has("system-dns");
-    if matches.has("system-dns") && !resolve_locally {
-        log_warn!("--system-dns only applies with --local-dns; ignoring");
-    }
+    let use_doh = doh_enabled(&matches, defaults.doh)?;
+    let doh_endpoints = doh_endpoints(&matches)?;
     let servers = dns_servers(&matches)?;
-    let dns_timeout = duration(&matches, "dns-timeout", Duration::from_secs(2))?;
+    let dns_timeout_default = if use_doh {
+        Duration::from_secs(5)
+    } else {
+        Duration::from_secs(2)
+    };
+    let dns_timeout = duration(&matches, "dns-timeout", dns_timeout_default)?;
     let socks_mode = matches!(&mode, ProxyMode::Socks);
     let mtu = number::<usize>(&matches, "mtu", 1280)?;
     if !(576..=65_535).contains(&mtu) {
@@ -583,20 +850,27 @@ async fn cmd_proxy(
     } else {
         &config.ipv6
     };
-    let default_sni = if full_stack {
-        CONNECT_SNI
-    } else {
-        crate::cloudflare::L4_CONNECT_SNI
-    };
     let sni = matches
         .get("sni-address")
-        .unwrap_or(default_sni)
+        .unwrap_or(defaults.sni)
+        .to_string();
+    let hybrid = full_stack && matches.has("hybrid");
+    let hybrid_timeout = duration(&matches, "hybrid-timeout", Duration::from_secs(2))?;
+    if hybrid && hybrid_timeout.is_zero() {
+        return Err("--hybrid-timeout must be greater than zero".into());
+    }
+    let l4_sni = matches
+        .get("l4-sni-address")
+        .unwrap_or(L4_CONNECT_SNI)
         .to_string();
     let link = Link {
         identity: identity.clone(),
         sni: sni.clone(),
         pin: pin.clone(),
         endpoint,
+        endpoints: endpoint_candidates,
+        fallback_endpoints,
+        transport_health: Arc::new(TransportHealth::default()),
         keepalive,
         initial_packet_size: initial,
         reconnect_delay,
@@ -612,7 +886,21 @@ async fn cmd_proxy(
             proxy_hooks,
             matches.has("always-reconnect"),
         )?;
-        TunnelClient::ip(network)
+        if hybrid {
+            let l4_endpoint = config.endpoint(ipv6, connect_port)?;
+            let proxy = Proxy::lazy(
+                &identity,
+                l4_endpoint,
+                pin.clone(),
+                keepalive,
+                initial,
+                ProxyHooks::default(),
+                &l4_sni,
+            );
+            TunnelClient::hybrid(proxy, network, hybrid_timeout)
+        } else {
+            TunnelClient::ip(network)
+        }
     } else {
         let proxy = Proxy::connect_with_hooks_and_sni(
             &identity,
@@ -626,36 +914,15 @@ async fn cmd_proxy(
         .await?;
         TunnelClient::l4(Arc::new(proxy))
     };
-    let udp_tunnel = if full_stack && (!resolve_locally || socks_mode) {
+    let udp_tunnel = if full_stack && socks_mode {
         Some(build_udp_tunnel(&config, &matches, link.clone()).await?)
     } else {
         None
     };
-    let dns = if !resolve_locally && full_stack {
-        let udp = udp_tunnel
-            .clone()
-            .ok_or("in-tunnel DNS requires a CONNECT-IP tunnel")?;
-        Some(Arc::new(crate::dns::InTunnelDns::with_udp(
-            client.clone(),
-            udp,
-            servers.clone(),
-            dns_timeout,
-        )?))
-    } else {
-        None
-    };
-    let local_dns = if resolve_locally && !system_dns {
-        Some(Arc::new(crate::dns::LocalDns::new(servers, dns_timeout)))
-    } else {
-        None
-    };
+    let dns = build_dns_resolver(client.clone(), use_doh, doh_endpoints, servers, dns_timeout)?;
     let udp = socks_mode.then_some(udp_tunnel).flatten();
-    let bind = matches.get("bind").unwrap_or("0.0.0.0");
-    let default_port = match mode {
-        ProxyMode::Socks => "1080",
-        ProxyMode::Http => "8000",
-    };
-    let port = matches.get("port").unwrap_or(default_port);
+    let bind = matches.get("bind").unwrap_or(defaults.bind);
+    let port = matches.get("port").unwrap_or(defaults.port);
     let bind_addr: SocketAddr = format!("{bind}:{port}").parse()?;
     let username = matches.get("username").unwrap_or("").to_string();
     let password = matches.get("password").unwrap_or("").to_string();
@@ -669,10 +936,7 @@ async fn cmd_proxy(
                         bind: bind_addr,
                         username,
                         password,
-                        resolve_locally,
-                        dns: dns.clone(),
-                        local_dns: local_dns.clone(),
-                        system_dns,
+                        dns: Some(dns.clone()),
                         udp,
                     },
                 )
@@ -685,10 +949,7 @@ async fn cmd_proxy(
                         bind: bind_addr,
                         username,
                         password,
-                        resolve_locally,
-                        dns,
-                        local_dns,
-                        system_dns,
+                        dns: Some(dns),
                     },
                 )
                 .await
@@ -706,18 +967,8 @@ async fn build_udp_tunnel(
     matches: &Matches,
     link: Link,
 ) -> Result<Arc<UdpTunnel>> {
-    let tunnel = IpConnection::dial_with_mode(
-        &link.identity,
-        &link.sni,
-        link.pin.clone(),
-        link.endpoint,
-        link.keepalive,
-        link.initial_packet_size,
-        link.http2,
-    )
-    .await?;
-    let (datagrams, mut capsules) = tunnel.split();
     let idle_timeout = duration(matches, "udp-timeout", Duration::from_secs(60))?;
+    let idle_timeout = (!idle_timeout.is_zero()).then_some(idle_timeout);
     let ipv4 = if matches.has("no-tunnel-ipv4") {
         ""
     } else {
@@ -728,22 +979,78 @@ async fn build_udp_tunnel(
     } else {
         &config.ipv6
     };
-    let udp = Arc::new(UdpTunnel::with_transport_link(
-        Arc::new(datagrams),
-        ipv4,
-        ipv6,
-        Some(link),
-        (!idle_timeout.is_zero()).then_some(idle_timeout),
-    ));
-    tokio::spawn(udp.clone().run());
-    tokio::spawn(async move {
-        while let Ok(Some(capsule)) = capsules.next_capsule().await {
-            if capsule.kind == crate::capsule::ADDRESS_ASSIGN {
-                log_info!("Tunnel address assignment received");
-            }
+    let tunnel = link.dial().await;
+    let udp = match tunnel {
+        Ok(tunnel) => {
+            let (datagrams, mut capsules) = tunnel.split();
+            tokio::spawn(async move {
+                while let Ok(Some(capsule)) = capsules.next_capsule().await {
+                    if capsule.kind == crate::capsule::ADDRESS_ASSIGN {
+                        log_info!("Tunnel address assignment received");
+                    }
+                }
+            });
+            Arc::new(UdpTunnel::with_transport_link(
+                Arc::new(datagrams),
+                ipv4,
+                ipv6,
+                Some(link),
+                idle_timeout,
+            ))
         }
-    });
+        Err(err) => {
+            log_warn!("UDP tunnel initial connect failed: {err}; retrying in background");
+            Arc::new(UdpTunnel::retrying(ipv4, ipv6, link, idle_timeout))
+        }
+    };
+    tokio::spawn(udp.clone().run());
     Ok(udp)
+}
+
+fn doh_endpoints(matches: &Matches) -> Result<Vec<crate::dns::DohEndpoint>> {
+    let raw = matches.all("doh");
+    if raw.is_empty() {
+        return Ok(crate::dns::default_doh_endpoints());
+    }
+    raw.iter()
+        .map(|url| crate::dns::DohEndpoint::parse(url))
+        .collect()
+}
+
+fn doh_enabled(matches: &Matches, default: bool) -> Result<bool> {
+    let urls = matches.all("doh");
+    let no_doh = matches.has("no-doh");
+    if no_doh && !urls.is_empty() {
+        return Err("use either --doh or --no-doh, not both".into());
+    }
+    Ok(if no_doh {
+        false
+    } else if urls.is_empty() {
+        default
+    } else {
+        true
+    })
+}
+
+fn build_dns_resolver(
+    client: Arc<TunnelClient>,
+    use_doh: bool,
+    doh_endpoints: Vec<crate::dns::DohEndpoint>,
+    servers: Vec<SocketAddr>,
+    timeout: Duration,
+) -> Result<Arc<crate::dns::Resolver>> {
+    let fallback = Arc::new(crate::dns::InTunnelDns::new(
+        client.clone(),
+        servers,
+        timeout,
+    )?);
+    if use_doh {
+        let resolver = crate::dns::DohDns::with_endpoints(client, timeout, doh_endpoints)?
+            .with_fallback(fallback);
+        Ok(Arc::new(crate::dns::Resolver::Https(Arc::new(resolver))))
+    } else {
+        Ok(Arc::new(crate::dns::Resolver::Tunnel(fallback)))
+    }
 }
 
 fn dns_servers(matches: &Matches) -> Result<Vec<SocketAddr>> {
@@ -804,11 +1111,11 @@ async fn cmd_nativetun(args: &[String], config_path: &str) -> Result<()> {
     let pin = pinned(&config, insecure)?;
     let connect_port = number::<u16>(&matches, "connect-port", 443)?;
     let http2 = matches.has("http2");
-    let endpoint = if http2 {
-        config.h2_endpoint(matches.has("ipv6"), connect_port)?
-    } else {
-        config.endpoint(matches.has("ipv6"), connect_port)?
-    };
+    let endpoint_candidates = config.endpoint_candidates(matches.has("ipv6"), connect_port, http2);
+    let fallback_endpoints = config.endpoint_candidates(matches.has("ipv6"), connect_port, !http2);
+    let endpoint = *endpoint_candidates
+        .first()
+        .ok_or("no MASQUE endpoint configured")?;
     let mtu = number::<usize>(&matches, "mtu", 1280)?;
     if !(576..=65_535).contains(&mtu) {
         return Err("MTU must be between 576 and 65535".into());
@@ -839,6 +1146,9 @@ async fn cmd_nativetun(args: &[String], config_path: &str) -> Result<()> {
             .unwrap_or(CONNECT_SNI)
             .to_string(),
         endpoint,
+        endpoints: endpoint_candidates,
+        fallback_endpoints,
+        transport_health: Arc::new(TransportHealth::default()),
         pinned_key: pin,
         keepalive: duration(&matches, "keepalive-period", Duration::from_secs(30))?,
         initial_packet_size: number::<u16>(&matches, "initial-packet-size", 0)?,
@@ -869,6 +1179,8 @@ async fn cmd_portfw(args: &[String], config_path: &str) -> Result<()> {
     specs.push(opt("remote-ports", Some("R")));
     specs.push(opt("dns", Some("d")));
     specs.push(opt("dns-timeout", Some("t")));
+    specs.push(opt("doh", None));
+    specs.push(flag("no-doh", None));
     specs.push(flag("dont-always-reconnect", None));
     let matches = parse(args, &specs)?;
     if matches.has("always-reconnect") && matches.has("dont-always-reconnect") {
@@ -879,11 +1191,11 @@ async fn cmd_portfw(args: &[String], config_path: &str) -> Result<()> {
     let pin = pinned(&config, matches.has("insecure"))?;
     let connect_port = number::<u16>(&matches, "connect-port", 443)?;
     let http2 = matches.has("http2");
-    let endpoint = if http2 {
-        config.h2_endpoint(matches.has("ipv6"), connect_port)?
-    } else {
-        config.endpoint(matches.has("ipv6"), connect_port)?
-    };
+    let endpoint_candidates = config.endpoint_candidates(matches.has("ipv6"), connect_port, http2);
+    let fallback_endpoints = config.endpoint_candidates(matches.has("ipv6"), connect_port, !http2);
+    let endpoint = *endpoint_candidates
+        .first()
+        .ok_or("no MASQUE endpoint configured")?;
     let mtu = number::<usize>(&matches, "mtu", 1280)?;
     if !(576..=65_535).contains(&mtu) {
         return Err("MTU must be between 576 and 65535".into());
@@ -930,6 +1242,9 @@ async fn cmd_portfw(args: &[String], config_path: &str) -> Result<()> {
             .to_string(),
         pin: pin.clone(),
         endpoint,
+        endpoints: endpoint_candidates,
+        fallback_endpoints,
+        transport_health: Arc::new(TransportHealth::default()),
         keepalive: duration(&matches, "keepalive-period", Duration::from_secs(30))?,
         initial_packet_size: number::<u16>(&matches, "initial-packet-size", 0)?,
         reconnect_delay: duration(&matches, "reconnect-delay", Duration::from_secs(1))?,
@@ -946,16 +1261,24 @@ async fn cmd_portfw(args: &[String], config_path: &str) -> Result<()> {
         !matches.has("dont-always-reconnect"),
     )?;
     let client = TunnelClient::ip(network);
+    let use_doh = doh_enabled(&matches, false)?;
+    let doh_endpoints = doh_endpoints(&matches)?;
+    let dns_timeout_default = if use_doh {
+        Duration::from_secs(5)
+    } else {
+        Duration::from_secs(2)
+    };
+    let dns_timeout = duration(&matches, "dns-timeout", dns_timeout_default)?;
     let dns = if local_mappings.is_empty() {
         None
     } else {
-        let udp = build_udp_tunnel(&config, &matches, link.clone()).await?;
-        Some(Arc::new(crate::dns::InTunnelDns::with_udp(
+        Some(build_dns_resolver(
             client.clone(),
-            udp,
+            use_doh,
+            doh_endpoints,
             dns_servers(&matches)?,
-            duration(&matches, "dns-timeout", Duration::from_secs(2))?,
-        )?))
+            dns_timeout,
+        )?)
     };
     for mapping in local_mappings {
         let client = client.clone();
@@ -1028,7 +1351,8 @@ fn print_help() {
         env!("CARGO_PKG_VERSION")
     );
     println!();
-    println!("Usage: carp [-c CONFIG] <COMMAND> [OPTIONS]");
+    println!("Usage: carp [-c CONFIG] [--verbose] [COMMAND] [OPTIONS]");
+    println!("       With no command, runs `socks`.");
     println!();
     println!("Commands:");
     println!("  register    Register a new device and enroll a key");
@@ -1044,7 +1368,13 @@ fn print_help() {
     println!("  version     Print version information");
     println!();
     println!("Global options:");
-    println!("  -c, --config <PATH>  Config file (default: config.json)");
+    println!(
+        "  -c, --config <PATH>  Config file (default: {})",
+        default_config_path()
+    );
+    println!("      --verbose        Print DNS queries and answer records");
+    println!("      --daemon         Run in the background (Unix; PID in ~/.carp/carp.pid)");
+    println!("      --log-file <PATH>  Daemon log (default: ~/.carp/carp.log; 20 MiB x 5 files)");
 }
 
 fn print_command_help(command: &str) {
@@ -1075,35 +1405,53 @@ fn print_command_help(command: &str) {
         "nativetun" => {
             println!("Usage: carp nativetun [OPTIONS]");
             println!();
-            print_tunnel_options();
+            print_tunnel_options(false, CONNECT_SNI);
             println!("  -n, --interface-name <NAME>  TUN interface name");
             println!("  -I, --no-iproute2            Linux: do not configure the interface");
             println!("      --persist                Linux: keep the interface after exit");
         }
         "socks" | "http-proxy" | "l4-socks" | "l4-http-proxy" => {
-            let default_port = if command.ends_with("socks") {
+            let full_socks = command == "socks";
+            let default_port = if full_socks {
+                "1234"
+            } else if command.ends_with("socks") {
                 "1080"
             } else {
                 "8000"
             };
             println!("Usage: carp {command} [OPTIONS]");
             println!();
-            println!("  -b, --bind <ADDR>        Listen address (default: 0.0.0.0)");
+            println!("  -b, --bind <ADDR>        Listen address (default: 127.0.0.1)");
             println!("  -p, --port <PORT>        Listen port (default: {default_port})");
             println!("  -u, --username <USER>    Proxy username");
             println!("  -w, --password <PASS>    Proxy password");
-            println!("  -d, --dns <SERVER>       DNS server; repeatable");
-            println!("  -t, --dns-timeout <TIME> DNS timeout (default: 2s)");
-            if command.starts_with("l4-") {
+            println!("  -d, --dns <SERVER>       DNS server over tunnel TCP; repeatable");
+            println!("  -t, --dns-timeout <TIME> DNS timeout (default: 2s, 5s with --doh)");
+            if full_socks {
                 println!(
-                    "  -l, --local-dns          Resolve proxy targets on the host (default: true)"
+                    "      --doh <URL>          DoH URL over tunnel TCP; repeatable (default: Cloudflare)"
                 );
             } else {
-                println!("  -l, --local-dns          Resolve proxy targets on the host");
+                println!("      --doh <URL>          DoH URL over tunnel TCP; repeatable");
             }
-            println!("      --system-dns         With -l, use the OS resolver");
+            println!("      --no-doh             Use plain DNS over tunnel TCP");
             if !command.starts_with("l4-") {
-                print_tunnel_options();
+                if full_socks {
+                    print_tunnel_options(true, DEFAULT_SOCKS_SNI);
+                } else {
+                    print_tunnel_options(false, CONNECT_SNI);
+                }
+                if command == "socks" || command == "http-proxy" {
+                    println!(
+                        "      --hybrid                    Prefer L4 CONNECT for TCP and fall back to CONNECT-IP"
+                    );
+                    println!(
+                        "      --l4-sni-address <NAME>     L4 CONNECT TLS server name (default: {L4_CONNECT_SNI})"
+                    );
+                    println!(
+                        "      --hybrid-timeout <TIME>     L4 attempt timeout before fallback (default: 2s)"
+                    );
+                }
                 println!("      --udp-timeout <TIME> SOCKS UDP idle timeout (default: 60s)");
             } else {
                 print_l4_tunnel_options();
@@ -1114,10 +1462,14 @@ fn print_command_help(command: &str) {
             println!();
             println!("  -L, --local-ports <MAP>  Local forwarding; repeatable");
             println!("  -R, --remote-ports <MAP> Listen on the tunnel and forward locally");
-            println!("  -d, --dns <SERVER>       DNS server for -L target names; repeatable");
-            println!("  -t, --dns-timeout <TIME> DNS timeout (default: 2s)");
+            println!(
+                "  -d, --dns <SERVER>       DNS server for -L target names over tunnel TCP; repeatable"
+            );
+            println!("  -t, --dns-timeout <TIME> DNS timeout (default: 2s, 5s with --doh)");
+            println!("      --doh <URL>          DoH URL over tunnel TCP; repeatable");
+            println!("      --no-doh             Use plain DNS over tunnel TCP");
             println!("      --dont-always-reconnect  Reconnect only when new activity arrives");
-            print_tunnel_options();
+            print_tunnel_options(false, CONNECT_SNI);
         }
         "completion" => {
             println!("Usage: carp completion <bash|zsh|fish|powershell>");
@@ -1132,7 +1484,7 @@ fn cmd_completion(args: &[String]) -> Result<()> {
     let commands = "register enroll account version nativetun socks l4-socks http-proxy l4-http-proxy portfw completion help";
     match shell {
         "bash" => println!(
-            "complete -W \"{commands}\" carp\ncomplete -W \"-c --config -h --help\" carp"
+            "complete -W \"{commands}\" carp\ncomplete -W \"-c --config -h --help --verbose\" carp"
         ),
         "zsh" => println!("#compdef carp\n_arguments '1:command:({commands})'"),
         "fish" => println!("complete -c carp -f -a \"{commands}\""),
@@ -1144,35 +1496,34 @@ fn cmd_completion(args: &[String]) -> Result<()> {
     Ok(())
 }
 
-fn print_tunnel_options() {
-    print_tunnel_options_inner(true);
-}
-
-fn print_l4_tunnel_options() {
-    println!("  -P, --connect-port <PORT>          MASQUE port (default: 443)");
-    println!("  -6, --ipv6                         Use the IPv6 endpoint");
-    println!("  -s, --sni-address <NAME>           TLS server name");
-    println!("  -k, --keepalive-period <TIME>      QUIC keepalive (default: 30s)");
-    println!("  -i, --initial-packet-size <BYTES>  Custom initial packet size");
-    println!("      --insecure                     Disable endpoint pinning");
-    println!("      --on-connect <PATH>            Hook after connect");
-    println!("      --on-disconnect <PATH>         Hook after disconnect");
-}
-
-fn print_tunnel_options_inner(include_http2: bool) {
-    println!("  -P, --connect-port <PORT>          MASQUE port (default: 443)");
-    println!("  -6, --ipv6                         Use the IPv6 endpoint");
+fn print_tunnel_options(http2_default: bool, sni_default: &str) {
+    println!("  -P, --connect-port <PORT>          MASQUE port (default: 443; 500 is also raced)");
+    println!("  -6, --ipv6                         Prefer the IPv6 endpoint");
     println!("  -F, --no-tunnel-ipv4               Disable the tunnel IPv4 address");
     println!("  -S, --no-tunnel-ipv6               Disable the tunnel IPv6 address");
-    println!("  -s, --sni-address <NAME>           TLS server name");
+    println!("  -s, --sni-address <NAME>           TLS server name (default: {sni_default})");
     println!("  -k, --keepalive-period <TIME>      QUIC keepalive (default: 30s)");
     println!("  -m, --mtu <BYTES>                  Tunnel MTU (default: 1280)");
     println!("  -i, --initial-packet-size <BYTES>  Custom initial packet size");
     println!("  -r, --reconnect-delay <TIME>       Reconnect delay (default: 1s)");
     println!("      --always-reconnect             Reconnect even while idle");
-    if include_http2 {
-        println!("      --http2                        Use TCP/HTTP/2 CONNECT-IP");
-    }
+    let http2_note = if http2_default {
+        " (default: on; --http2=false disables)"
+    } else {
+        ""
+    };
+    println!("      --http2                        Use TCP/HTTP/2 CONNECT-IP{http2_note}");
+    println!("      --insecure                     Disable endpoint pinning");
+    println!("      --on-connect <PATH>            Hook after connect");
+    println!("      --on-disconnect <PATH>         Hook after disconnect");
+}
+
+fn print_l4_tunnel_options() {
+    println!("  -P, --connect-port <PORT>          MASQUE port (default: 443)");
+    println!("  -6, --ipv6                         Use the IPv6 endpoint");
+    println!("  -s, --sni-address <NAME>           TLS server name (default: {L4_CONNECT_SNI})");
+    println!("  -k, --keepalive-period <TIME>      QUIC keepalive (default: 30s)");
+    println!("  -i, --initial-packet-size <BYTES>  Custom initial packet size");
     println!("      --insecure                     Disable endpoint pinning");
     println!("      --on-connect <PATH>            Hook after connect");
     println!("      --on-disconnect <PATH>         Hook after disconnect");
@@ -1207,29 +1558,225 @@ mod tests {
     #[test]
     fn parses_grouped_and_attached_short_options() {
         let matches = parse(
-            &["-6l".to_string(), "-p8080".to_string()],
+            &["-6F".to_string(), "-p8080".to_string()],
             &proxy_specs(true),
         )
         .unwrap();
         assert!(matches.has("ipv6"));
-        assert!(matches.has("local-dns"));
+        assert!(matches.has("no-tunnel-ipv4"));
         assert_eq!(matches.get("port"), Some("8080"));
+    }
+
+    #[test]
+    fn defaults_to_socks_without_a_command() {
+        let empty: Vec<String> = Vec::new();
+        let (command, args) = command_and_args(&empty);
+        assert_eq!(command, "socks");
+        assert!(args.is_empty());
+
+        let options = vec!["--port".to_string(), "20000".to_string()];
+        let (command, args) = command_and_args(&options);
+        assert_eq!(command, "socks");
+        assert_eq!(args, options.as_slice());
+    }
+
+    #[test]
+    fn explicit_commands_are_preserved() {
+        let args = vec!["http-proxy".to_string(), "--port".to_string()];
+        let (command, args) = command_and_args(&args);
+        assert_eq!(command, "http-proxy");
+        assert_eq!(args, &["--port".to_string()][..]);
+    }
+
+    #[test]
+    fn extracts_global_verbose_option() {
+        let args = vec![
+            "--config".to_string(),
+            "custom.json".to_string(),
+            "socks".to_string(),
+            "--verbose".to_string(),
+            "--port".to_string(),
+            "20000".to_string(),
+        ];
+        let (globals, rest) = extract_globals(&args).unwrap();
+        assert_eq!(globals.config_path, "custom.json");
+        assert!(globals.config_explicit);
+        assert!(globals.verbose);
+        assert_eq!(
+            rest,
+            &[
+                "socks".to_string(),
+                "--port".to_string(),
+                "20000".to_string()
+            ][..]
+        );
+
+        let (globals, _) = extract_globals(&["--verbose=false".to_string()]).unwrap();
+        assert!(!globals.verbose);
+        assert!(extract_globals(&["--verbose=invalid".to_string()]).is_err());
+    }
+
+    #[test]
+    fn default_config_lives_under_the_carp_home() {
+        assert!(Path::new(&default_config_path()).ends_with(Path::new(".carp").join("config.json")));
+    }
+
+    #[test]
+    fn extracts_daemon_options() {
+        let args = vec![
+            "--daemon".to_string(),
+            "--log-file=run/carp.log".to_string(),
+            "socks".to_string(),
+            "--port".to_string(),
+            "20000".to_string(),
+        ];
+        let (globals, rest) = extract_globals(&args).unwrap();
+        assert!(globals.daemon);
+        assert_eq!(globals.log_file.as_deref(), Some("run/carp.log"));
+        assert_eq!(
+            rest,
+            &[
+                "socks".to_string(),
+                "--port".to_string(),
+                "20000".to_string()
+            ][..]
+        );
+
+        let (globals, _) = extract_globals(&["--daemon=false".to_string()]).unwrap();
+        assert!(!globals.daemon);
+        assert!(extract_globals(&["--daemon=invalid".to_string()]).is_err());
+        assert!(extract_globals(&["--log-file".to_string()]).is_err());
+    }
+
+    #[test]
+    fn daemon_reexec_args_preserve_globals_and_command() {
+        let globals = Globals {
+            config_path: "custom.json".to_string(),
+            config_explicit: true,
+            verbose: true,
+            daemon: true,
+            log_file: None,
+        };
+        let rest = vec![
+            "socks".to_string(),
+            "--doh".to_string(),
+            "https://1.1.1.1/dns-query".to_string(),
+        ];
+        assert_eq!(
+            daemon_command_args(&globals, &rest),
+            vec![
+                "--config".to_string(),
+                "custom.json".to_string(),
+                "--verbose".to_string(),
+                "socks".to_string(),
+                "--doh".to_string(),
+                "https://1.1.1.1/dns-query".to_string()
+            ]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn daemon_pid_helpers_detect_live_and_missing_pids() {
+        assert!(process_alive(std::process::id()));
+        assert!(!process_alive(0));
+
+        let path = std::env::temp_dir().join(format!(
+            "carp-daemon-pid-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::write(&path, format!("{}\n", std::process::id())).unwrap();
+        assert_eq!(read_pid_file(&path).unwrap(), Some(std::process::id()));
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(read_pid_file(&path).unwrap(), None);
+    }
+
+    #[test]
+    fn parses_repeatable_doh_urls() {
+        let args = vec![
+            "--doh".to_string(),
+            "https://1.1.1.1/dns-query".to_string(),
+            "--doh".to_string(),
+            "https://9.9.9.9/dns-query".to_string(),
+        ];
+        for full_stack in [true, false] {
+            let matches = parse(&args, &proxy_specs(full_stack)).unwrap();
+            assert_eq!(
+                matches.all("doh"),
+                vec![
+                    "https://1.1.1.1/dns-query".to_string(),
+                    "https://9.9.9.9/dns-query".to_string()
+                ]
+            );
+        }
+        assert!(parse(&["--doh".to_string()], &proxy_specs(true)).is_err());
+    }
+
+    #[test]
+    fn dns_servers_do_not_disable_default_doh() {
+        let matches = parse(
+            &["--dns".to_string(), "9.9.9.9".to_string()],
+            &proxy_specs(true),
+        )
+        .unwrap();
+        assert!(doh_enabled(&matches, true).unwrap());
+
+        let matches = parse(&["--no-doh".to_string()], &proxy_specs(true)).unwrap();
+        assert!(!doh_enabled(&matches, true).unwrap());
+
+        let matches = parse(
+            &[
+                "--no-doh".to_string(),
+                "--doh".to_string(),
+                "https://1.1.1.1/dns-query".to_string(),
+            ],
+            &proxy_specs(true),
+        )
+        .unwrap();
+        assert!(doh_enabled(&matches, true).is_err());
     }
 
     #[test]
     fn boolean_false_values_override_the_option() {
         let matches = parse(
-            &[
-                "-l=true".to_string(),
-                "--local-dns=false".to_string(),
-                "--ipv6=false".to_string(),
-            ],
+            &["--ipv6=false".to_string(), "--http2=false".to_string()],
             &proxy_specs(true),
         )
         .unwrap();
-        assert!(!matches.has("local-dns"));
         assert!(!matches.has("ipv6"));
-        assert_eq!(matches.get_bool("local-dns"), Some(false));
+        assert_eq!(matches.get_bool("http2"), Some(false));
+
+        let matches = parse(&["--no-doh".to_string()], &proxy_specs(true)).unwrap();
+        assert!(matches.has("no-doh"));
+    }
+
+    #[test]
+    fn socks_defaults_to_http2_and_doh() {
+        let defaults = proxy_defaults(&ProxyMode::Socks, true);
+        assert_eq!(defaults.bind, "127.0.0.1");
+        assert_eq!(defaults.port, "1234");
+        assert!(defaults.http2);
+        assert!(defaults.doh);
+        assert_eq!(defaults.sni, "mp.weixin.qq.com");
+    }
+
+    #[test]
+    fn other_proxy_modes_keep_their_existing_transports() {
+        let l4 = proxy_defaults(&ProxyMode::Socks, false);
+        assert_eq!(l4.bind, "127.0.0.1");
+        assert_eq!(l4.port, "1080");
+        assert!(!l4.http2);
+        assert!(!l4.doh);
+
+        let http = proxy_defaults(&ProxyMode::Http, true);
+        assert_eq!(http.bind, "127.0.0.1");
+        assert_eq!(http.port, "8000");
+        assert!(!http.http2);
+        assert!(!http.doh);
     }
 
     #[test]

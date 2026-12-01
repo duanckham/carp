@@ -27,17 +27,16 @@ fn server_tls(identity: &Identity) -> Arc<rustls::ServerConfig> {
     Arc::new(config)
 }
 
-async fn read_frame(recv: &mut quinn::RecvStream) -> Option<(u64, Vec<u8>)> {
-    let mut buf = Vec::new();
+async fn read_frame(recv: &mut quinn::RecvStream, buf: &mut Vec<u8>) -> Option<(u64, Vec<u8>)> {
     loop {
-        if let Ok((kind, kind_len)) = varint::get(&buf) {
+        if let Ok((kind, kind_len)) = varint::get(buf) {
             if let Ok((len, len_len)) = varint::get(&buf[kind_len..]) {
                 let len = len as usize;
-                if buf.len() >= kind_len + len_len + len {
-                    return Some((
-                        kind,
-                        buf[kind_len + len_len..kind_len + len_len + len].to_vec(),
-                    ));
+                let frame_len = kind_len + len_len + len;
+                if buf.len() >= frame_len {
+                    let payload = buf[kind_len + len_len..frame_len].to_vec();
+                    buf.drain(..frame_len);
+                    return Some((kind, payload));
                 }
             }
         }
@@ -70,8 +69,10 @@ async fn start_h3_proxy(identity: &Identity) -> SocketAddr {
             let conn = incoming.await.unwrap();
             tokio::spawn(async move {
                 while let Ok((mut send, mut recv)) = conn.accept_bi().await {
+                    let mut frame_buffer = Vec::new();
                     tokio::spawn(async move {
-                        let Some((_kind, block)) = read_frame(&mut recv).await else {
+                        let Some((_kind, block)) = read_frame(&mut recv, &mut frame_buffer).await
+                        else {
                             return;
                         };
                         let fields = qpack::decode_fields(&block).unwrap();
@@ -80,12 +81,14 @@ async fn start_h3_proxy(identity: &Identity) -> SocketAddr {
                             .find(|field| field.name == ":authority")
                             .and_then(|field| field.value.clone())
                             .unwrap();
-                        let mut tcp = tokio::net::TcpStream::connect(&authority).await.unwrap();
+                        let mut tcp = tokio::net::TcpStream::connect(authority.as_ref())
+                            .await
+                            .unwrap();
                         write_frame(&mut send, 0x01, &qpack::encode_status(200)).await;
                         let mut buf = vec![0u8; 8192];
                         loop {
                             tokio::select! {
-                                frame = read_frame(&mut recv) => {
+                                frame = read_frame(&mut recv, &mut frame_buffer) => {
                                     match frame {
                                         Some((0, data)) => {
                                             if tcp.write_all(&data).await.is_err() {

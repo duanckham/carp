@@ -28,17 +28,16 @@ fn server_tls(identity: &Identity) -> Arc<rustls::ServerConfig> {
     Arc::new(config)
 }
 
-async fn read_frame(recv: &mut quinn::RecvStream) -> Option<(u64, Vec<u8>)> {
-    let mut buf = Vec::new();
+async fn read_frame(recv: &mut quinn::RecvStream, buf: &mut Vec<u8>) -> Option<(u64, Vec<u8>)> {
     loop {
-        if let Ok((kind, kind_len)) = varint::get(&buf) {
+        if let Ok((kind, kind_len)) = varint::get(buf) {
             if let Ok((len, len_len)) = varint::get(&buf[kind_len..]) {
                 let len = len as usize;
-                if buf.len() >= kind_len + len_len + len {
-                    return Some((
-                        kind,
-                        buf[kind_len + len_len..kind_len + len_len + len].to_vec(),
-                    ));
+                let frame_len = kind_len + len_len + len;
+                if buf.len() >= frame_len {
+                    let payload = buf[kind_len + len_len..frame_len].to_vec();
+                    buf.drain(..frame_len);
+                    return Some((kind, payload));
                 }
             }
         }
@@ -71,7 +70,8 @@ async fn start_ip_echo(identity: &Identity) -> SocketAddr {
         let incoming = endpoint.accept().await.unwrap();
         let conn = incoming.await.unwrap();
         let (mut send, mut recv) = conn.accept_bi().await.unwrap();
-        let (_kind, block) = read_frame(&mut recv).await.unwrap();
+        let mut frame_buffer = Vec::new();
+        let (_kind, block) = read_frame(&mut recv, &mut frame_buffer).await.unwrap();
         let fields = carp::qpack::decode_fields(&block).unwrap();
         assert!(fields
             .iter()
@@ -138,13 +138,13 @@ async fn udp_flows_roundtrip_through_connect_ip() {
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(echoed, b"ping");
+    assert_eq!(&echoed[..], b"ping");
     udp.send(second, b"pong").unwrap();
     let echoed = tokio::time::timeout(Duration::from_secs(5), second_receiver.recv())
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(echoed, b"pong");
+    assert_eq!(&echoed[..], b"pong");
     assert!(receiver.try_recv().is_err());
 }
 
@@ -203,10 +203,7 @@ async fn socks5_udp_associate_relays_datagrams() {
             bind: socks_addr,
             username: String::new(),
             password: String::new(),
-            resolve_locally: true,
             dns: None,
-            local_dns: None,
-            system_dns: false,
             udp: Some(udp),
         },
     ));

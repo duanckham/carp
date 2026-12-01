@@ -1,3 +1,4 @@
+pub(crate) mod buffer;
 pub mod capsule;
 pub mod cli;
 pub mod cloudflare;
