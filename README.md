@@ -22,6 +22,21 @@ loopback sockets:
 cargo test
 ```
 
+## Homebrew
+
+On macOS, install the latest universal build from the Homebrew tap:
+
+```sh
+brew install duanckham/carp/carp
+```
+
+Or tap the repository once and then use the short formula name:
+
+```sh
+brew tap duanckham/carp
+brew install carp
+```
+
 ## Release Builds
 
 Pushes to a `release/x.y.z` branch build a universal macOS binary for arm64 and
